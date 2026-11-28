@@ -843,7 +843,11 @@ fn book_grade_band_compatible(title_or_meta: &str, grade: &str, question: &str) 
     // Reject PAUD / Fase Fondasi guides when targeting SD/SMP/SMA or Paket A/B/C
     let is_paud_book = lower.contains("fase fondasi")
         || lower.contains("taman kanak")
-        || lower.contains("dasar-dasar literasi, matematika, sains")
+        || lower.contains("anak usia dini")
+        || lower.contains("prasekolah")
+        || lower.contains("dasar-dasar literasi")
+        || lower.contains("dasar dasar literasi")
+        || lower.contains("teknologi, rekayasa, dan seni")
         || has_token(&tokens, "paud")
         || has_token(&tokens, "tk");
     if is_paud_book && !has_token(&target_tokens, "paud") && !has_token(&target_tokens, "tk") {
@@ -953,6 +957,38 @@ fn source_subject_matches_effective(
     true
 }
 
+fn math_or_topic_conflicts(item_title: &str, question: &str) -> bool {
+    let title = item_title.to_ascii_lowercase();
+    let q = question.to_ascii_lowercase();
+
+    let q_is_add_sub = q.contains("penjumlahan") || q.contains("pengurangan") || q.contains("bilangan cacah");
+    let q_mentions_fractions = q.contains("pecahan") || q.contains("desimal") || q.contains("persen");
+    let q_mentions_mul_div = q.contains("perkalian") || q.contains("pembagian");
+    let q_mentions_geo = q.contains("bangun") || q.contains("geometri") || q.contains("sudut") || q.contains("luas") || q.contains("keliling");
+
+    if q_is_add_sub {
+        if !q_mentions_fractions && (title.contains("pecahan") || title.contains("desimal") || title.contains("persen")) {
+            return true;
+        }
+        if !q_mentions_mul_div && (title.contains("perkalian") || title.contains("pembagian")) {
+            return true;
+        }
+        if !q_mentions_geo && (title.contains("bangun datar") || title.contains("bangun ruang") || title.contains("geometri")) {
+            return true;
+        }
+    }
+
+    // For fresh generic RPP requests without fraction/algebra mention, avoid citing mismatched specific topic materials
+    let is_generic_math_rpp = is_fresh_rpp_request(question) && !q_mentions_fractions && !q_mentions_mul_div;
+    if is_generic_math_rpp
+        && (title.contains("perkalian dan pembagian pecahan") || title.contains("pra aljabar"))
+    {
+        return true;
+    }
+
+    false
+}
+
 fn sanitize_client_context_for_subject(
     raw_ctx: &str,
     effective_subject: &str,
@@ -980,10 +1016,11 @@ fn sanitize_client_context_for_subject(
         {
             continue;
         }
-        // Strip cross-subject material references from client context if they contradict effective_subject
+        // Strip cross-subject or conflicting sub-topic material references from client context
         if (lower.starts_with("- materi/modul ajar terkini:")
             || lower.starts_with("- referensi materi terbaru"))
-            && !source_subject_matches_effective("", trimmed, effective_subject)
+            && (!source_subject_matches_effective("", trimmed, effective_subject)
+                || math_or_topic_conflicts(trimmed, question))
         {
             continue;
         }
@@ -1066,6 +1103,7 @@ async fn fetch_grounded_curriculum_sources(
                 if !title.is_empty()
                     && book_grade_band_compatible(&title, &combined_grade_target, question)
                     && source_subject_matches_effective(&subj, &title, &effective_subject)
+                    && !math_or_topic_conflicts(&title, question)
                 {
                     sources.push(format!(
                         "Buku SIBI \"{title}\" ({publisher}{}{})",
@@ -1118,6 +1156,7 @@ async fn fetch_grounded_curriculum_sources(
             if title.is_empty()
                 || !book_grade_band_compatible(&grade_meta, &combined_grade_target, question)
                 || !source_subject_matches_effective(&subj, &title, &effective_subject)
+                || math_or_topic_conflicts(&title, question)
             {
                 continue;
             }
@@ -1170,6 +1209,7 @@ async fn fetch_grounded_curriculum_sources(
             if !title.is_empty()
                 && book_grade_band_compatible(&grade_meta, &combined_grade_target, question)
                 && source_subject_matches_effective(&m_subj, &title, &effective_subject)
+                && !math_or_topic_conflicts(&title, question)
             {
                 let by_author = if author.is_empty() { String::new() } else { format!(" ({author})") };
                 sources.push(format!("Modul Ajar \"{title}\" — {m_grade}{by_author}"));
@@ -1727,8 +1767,8 @@ async fn prepare_tanya_ai_context(
         - Tahun Ajaran Aktif Resmi di Database: T.A {db_academic_year} (Semester {sem_label})\n\
         - INSTRUKSI KETAT: Seluruh analisis, rekomendasi, dan jawaban WAJIB merujuk ke Tahun Ajaran resmi aktif di database yaitu T.A {db_academic_year} (Semester {sem_label}). DILARANG MENGGUNAKAN tahun kadaluarsa seperti 2024/2025.\n\
         - IDENTITAS PLATFORM & ISTILAH KURIKULUM: Nama resmi sistem/LMS ini adalah **LMS Akselerasi Edu** dan asisten AI-nya adalah **Akselerasi Edu AI** (DILARANG KERAS menulis `SchoolOS`, `LMS SchoolOS`, atau `Akselerasi Edu Al`). Patuhi Kurikulum Merdeka sepenuhnya: gunakan **CP, TP, ATP, dan KKTP** (DILARANG mencampur istilah K-13 seperti `Kompetensi Dasar (KD)`, `KD-4`, `KD Inti`, atau `KKM`).\n\
-        - VALIDASI KETAT MAPEL vs TOPIK vs KODE MODUL vs SUMBER SIBI: Jika menyusun Modul Ajar / RPP, **Mata Pelajaran** di Identitas Modul, **Kode Modul** (`MOD-MTK` untuk Matematika, `MOD-BIN` untuk Bahasa Indonesia, `MOD-IPAS` untuk IPAS), **Topik/Materi**, seluruh kegiatan, dan **Sumber** WAJIB 100% berasal dari satu rumpun mata pelajaran yang sama! Karena mata pelajaran fokus sesi ini adalah **{subject}**, pilih/bahas topik yang 100% sesuai rumpun **{subject}** (DILARANG KERAS menulis `Mata Pelajaran: Matematika (Umum)` dengan topik `Unsur Intrinsik Teks Fiksi`, atau sebaliknya). HANYA kutip Buku SIBI / Materi Ajar dari daftar apabila judul dan materinya benar-benar membahas **topik dan jenjang yang sama** (JANGAN mengutip buku PAUD, SMP/MTs, SMA/SMK, atau materi Pecahan/Pra Aljabar jika topiknya berbeda; jika tidak ada judul yang cocok topiknya, cukup tulis acuan resmi Kurikulum Merdeka BSKAP saja). Cantumkan `📚 **Sumber:**` CUKUP SATU KALI di bagian paling akhir tanpa menduplikasi baris `📚 Sumber:`. DILARANG KERAS menulis catatan meta-verifikasi sistem di akhir dokumen seperti `*Catatan: Semua komponen di atas telah diverifikasi...*` atau menyebut aturan `Tag <br> dan kode LaTeX` di dalam output!\n\
-        - BAHASA, KAIDAH PUEBI/EYD V, KONSISTENSI RPP, BATAS NILAI & FORMAT PDF BERSIH: Gunakan ejaan Bahasa Indonesia baku sesuai EYD V / PUEBI & KBBI tanpa typo ('RENCANA PELAKSANAAN PEMBELAJARAN', 'aktivasi', 'menumbuhkan motivasi', 'tokoh cerita', 'kesiapan belajar', 'praktik', 'saksama', 'soal cerita', 'Capaian Pembelajaran', 'Asesmen', 'Kerangka Pembelajaran', 'Nilai Tempat', 'Guru:', 'Produktivitas', 'Aktivitas', 'Kolaborasi', 'Efektivitas', 'Produksi', 'memengaruhi', 'mengubah', 'analisis', 'risiko'; JANGAN menulis 'PELaksanaan', 'aktifasi', 'Menyalurkan motivasi', 'penyanyi cerita', 'ketataman hati', 'Praktek', 'seksama', 'Ujian Capai', 'masalah kata (story problem)', 'Mengerjakan masalah menyelenggarakan...', 'Tata Tertib Analisis Selanjutnya', 'Capai Pembelajaran', 'CP Capai', 'Assesmen', 'Skeletasi', 'Gurunya:', 'rumpun nilai', 'rangkuman nilai', atau 'produkkan'). Jika menyusun Modul Ajar / RPP: (1) pastikan alokasi menit di header, tabel, dan sub-bagian Langkah Pelaksanaan cocok tepat 100%, (2) pastikan tiap sub-bagian A/B/C/D memulai penomoran dari 1., (3) pastikan contoh soal Matematika selaras 100% dengan indikator teknik hitung (tanpa menyimpan/meminjam vs dengan menyimpan/meminjam), (4) DILARANG menulis himpunan bagian melebihi totalnya seperti '17 siswa aktif (termasuk 46 siswa butuh pendampingan...)', dan (5) JANGAN mengklaim data at-risk sekolah umum ke satu rombel spesifik kecuali memang ada pada kombinasi (Kelas • Mapel). Untuk batas KKTP gunakan pertidaksamaan tegas tanpa celah (`≥ 70` vs `< 70`). DILARANG menulis tag `<br>` mentah dalam sel tabel Markdown atau token LaTeX (`\\dots`, `\\ldots`, `$...$`); gunakan simbol Unicode bersih (`...`, `< , > , =`, `≥`, `≤`).\n\
+        - VALIDASI KETAT MAPEL vs TOPIK vs KODE MODUL vs SUMBER SIBI: Jika menyusun Modul Ajar / RPP, **Mata Pelajaran** di Identitas Modul, **Kode Modul** (`MOD-MTK` untuk Matematika, `MOD-BIN` untuk Bahasa Indonesia, `MOD-IPAS` untuk IPAS), **Topik/Materi**, seluruh kegiatan, dan **Sumber** WAJIB 100% berasal dari satu rumpun mata pelajaran & sub-topik yang sama! Karena mata pelajaran fokus sesi ini adalah **{subject}**, pilih/bahas topik yang 100% sesuai rumpun **{subject}** (DILARANG KERAS menulis `Mata Pelajaran: Matematika (Umum)` dengan topik `Unsur Intrinsik Teks Fiksi`, atau sebaliknya). HANYA kutip Buku SIBI / Materi Ajar dari daftar apabila judul dan materinya benar-benar membahas **topik dan jenjang yang sama** (JANGAN mengutip buku PAUD/TK seperti `Dasar-Dasar Literasi, Matematika, Sains...`, buku SMP/MTs, SMA/SMK, atau materi sub-topik berbeda seperti `Perkalian dan Pembagian Pecahan` pada modul `Penjumlahan dan Pengurangan`; jika tidak ada judul yang cocok topiknya, cukup tulis acuan resmi Kurikulum Merdeka BSKAP saja). Cantumkan `📚 **Sumber:** ...` CUKUP SATU BARIS di akhir dokumen — JANGAN membuat heading terpisah `### 📚 Sumber:` di atas baris `📚 **Sumber:**` agar tidak terjadi duplikasi `Sumber: Sumber:`. DILARANG KERAS menulis catatan meta-verifikasi sistem di akhir dokumen seperti `*Catatan: Semua komponen di atas telah diverifikasi...*`!\n\
+        - BAHASA, KAIDAH PUEBI/EYD V, KONSISTENSI RPP, SKALA MATEMATIKA & FORMAT PDF BERSIH: Gunakan ejaan Bahasa Indonesia baku sesuai EYD V / PUEBI & KBBI tanpa typo ('CAPAIAN PEMBELAJARAN (CP)', 'PEMAHAMAN BERMAKNA', 'Stimulus Pembelajaran', 'Pertanyaan Pemantik', 'Teknik: Tes Tertulis Akhir Modul', 'RENCANA PELAKSANAAN PEMBELAJARAN', 'aktivasi', 'menumbuhkan motivasi', 'mayoritas', 'verbal', 'tokoh cerita', 'kesiapan belajar', 'praktik', 'saksama', 'soal cerita', 'Asesmen', 'Kerangka Pembelajaran', 'Nilai Tempat', 'Guru:'; JANGAN menulis 'CAPAian', 'PENDEKARAN PEMAHAMAN BERMAKNA', 'Stimulus Peminat', 'Pemantik (Pertanyaan Memantik)', 'rak rakannya', 'visual atau verba', 'Majoritas', 'batu tangan atau tali keriting', 'Tes/Tes Akhir Modul', 'remedial pengayaan', 'pinjaman melintang', 'PELaksanaan', 'aktifasi', 'Menyalurkan motivasi', 'Assesmen', 'Skeletasi', 'Gurunya:', 'rumpun nilai', atau 'produkkan'). Jika menyusun Modul Ajar / RPP: (1) pastikan alokasi menit di header, tabel, dan sub-bagian cocok 100%, penomoran tiap sub-bagian mulai dari `1.`; (2) sesuaikan cakupan bilangan dengan Fase Kurikulum Merdeka (Fase B / Paket A Kelas IV = **bilangan cacah sampai 10.000**, BUKAN 'bilangan bulat hingga ratusan ribu'), dan pastikan tangga diferensiasi monoton naik (`Remedial < Standar ≤ Pengayaan`: misal Remedial 2–3 angka sederhana tanpa menyimpan/meminjam seperti `24 + 15` dengan blok nilai tempat/kartu bilangan, Standar sampai `10.000`, Pengayaan soal cerita 2–3 langkah ribuan hingga `10.000`); (3) VERIFIKASI TEKNIK HITUNG PER NILAI TEMPAT: pada pengurangan `a - b` seperti `500 - 235 = 265`, karena satuan `0 < 5` dan puluhan `0 < 3`, WAJIB jelaskan langkah **meminjam / penukaran nilai tempat** (`4 ratusan + 9 puluhan + 10 satuan`) — DILARANG mengklaim 'tidak memerlukan pinjaman'!; (4) soal cerita beruang WAJIB memakai satuan `Rp` nominal wajar Indonesia (`Rp50.000`, `Rp23.500`), variasikan kunci jawaban (jangan semua `A`), rubrik `Skor 0–4` WAJIB punya 5 baris (`4, 3, 2, 1, 0`) atau pakai `Skor 1–4` untuk 4 baris, dan tindak lanjut KKTP `< 70` adalah **remedial** (BUKAN 'remedial pengayaan'); (5) HANYA kutip jumlah siswa unik At-Risk yang sesuai rombel target (JANGAN mengklaim total alert/agregat lintas rombel ke satu rombel tertentu!). Untuk batas KKTP gunakan pertidaksamaan tegas (`≥ 70` vs `< 70`). DILARANG menulis tag `<br>` mentah, token LaTeX (`\\dots`, `$...$`), atau membungkus ekspresi aritmetika biasa (`500 + 200 - 100`) dalam backtick Markdown.\n\
         {puebi_guardrail}\n\
         - KEJUJURAN AKADEMIK & SITASI SUMBER: Jika ragu pada fakta spesifik, katakan terus terang jangan mengarang angka taksiran atau mengarang aturan tata bahasa. Akhiri setiap jawaban edukatif/analitis dengan bagian singkat:\n  📚 **Sumber:** ...\n\
         {sources_block}\n\
@@ -2050,4 +2090,35 @@ async fn submit_ai_feedback(
         },
         req_ctx.request_id,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_paud_sibi_guide_and_mismatched_math_subtopics_for_paket_a_rpp() {
+        let paud_title = "Panduan Guru: Dasar-Dasar Literasi, Matematika, Sains, Teknologi, Rekayasa, dan Seni (Edisi Revisi)";
+        assert!(!book_grade_band_compatible(
+            paud_title,
+            "GURU WORKSTATION Paket A Setara SD Kelas IV",
+            "Buat draf Modul Ajar Matematika tentang penjumlahan dan pengurangan"
+        ));
+
+        assert!(book_grade_band_compatible(
+            "Buku Siswa Matematika untuk SD/MI Kelas IV",
+            "Paket A Setara SD Kelas IV",
+            "Buat draf Modul Ajar Matematika tentang penjumlahan dan pengurangan"
+        ));
+
+        assert!(math_or_topic_conflicts(
+            "Cara Menghitung Perkalian dan Pembagian Pecahan",
+            "Buat draf Modul Ajar Matematika tentang penjumlahan dan pengurangan bilangan cacah"
+        ));
+
+        assert!(!math_or_topic_conflicts(
+            "Penjumlahan dan Pengurangan Bilangan Cacah sampai 10.000",
+            "Buat draf Modul Ajar Matematika tentang penjumlahan dan pengurangan bilangan cacah"
+        ));
+    }
 }

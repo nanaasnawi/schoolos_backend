@@ -706,6 +706,33 @@ pub fn normalize_ai_indonesian_typos(raw: &str) -> String {
         ("PELaksanaan", "PELAKSANAAN"),
         ("Pelaksanaan Pembelajaran", "Pelaksanaan Pembelajaran"),
         ("PEMBelajaran", "PEMBELAJARAN"),
+        ("CAPAian PEMBELAJARAN", "CAPAIAN PEMBELAJARAN"),
+        ("CAPAian", "CAPAIAN"),
+        ("PENDEKARAN PEMAHAMAN BERMAKNA", "PEMAHAMAN BERMAKNA"),
+        ("Pendekaran Pemahaman Bermakna", "Pemahaman Bermakna"),
+        ("PENDEKARAN", "PENDEKATAN"),
+        ("Pendekaran", "Pendekatan"),
+        ("pendekaran", "pendekatan"),
+        ("Stimulus Peminat", "Stimulus Pembelajaran"),
+        ("stimulus peminat", "stimulus pembelajaran"),
+        ("Pemantik (Pertanyaan Memantik)", "Pertanyaan Pemantik"),
+        ("rak rakannya", "rak bukunya"),
+        ("rak-rakannya", "rak bukunya"),
+        ("visual atau verba ", "visual atau verbal "),
+        ("visual atau verba.", "visual atau verbal."),
+        ("visual atau verba,", "visual atau verbal,"),
+        ("Majoritas", "Mayoritas"),
+        ("majoritas", "mayoritas"),
+        ("batu tangan atau tali keriting", "blok nilai tempat atau kartu bilangan"),
+        ("batu tangan", "blok nilai tempat"),
+        ("tali keriting", "kartu bilangan"),
+        ("Tes/Tes Akhir Modul", "Tes Tertulis Akhir Modul"),
+        ("Tes/Tes ", "Tes Tertulis "),
+        ("remedial pengayaan", "remedial"),
+        ("Remedial pengayaan", "Remedial"),
+        ("pinjaman melintang", "teknik meminjam"),
+        ("Sumber: Sumber:", "Sumber:"),
+        ("Sumber: **Sumber:**", "Sumber:"),
         ("Menyalurkan motivasi", "Menumbuhkan motivasi"),
         ("menyalurkan motivasi", "menumbuhkan motivasi"),
         ("Mengerjakan masalah menyelenggarakan operasi hitung", "Menyelesaikan soal menggunakan operasi hitung"),
@@ -782,7 +809,54 @@ pub fn normalize_ai_indonesian_typos(raw: &str) -> String {
     if out.contains("📚Sumber:") {
         out = out.replace("📚Sumber:", "📚 Sumber:");
     }
-    // Hapus duplikasi baris beruntun `📚 **Sumber:**` atau `📚 Sumber:`
+    // Hapus duplikasi heading + baris `📚 **Sumber:**` atau `📚 Sumber:` (termasuk `### 📚 Sumber:\n\n📚 **Sumber:** ...`)
+    let mut deduped_lines: Vec<String> = Vec::new();
+    let raw_lines: Vec<&str> = out.lines().collect();
+    let is_standalone_sumber_header = |line: &str| -> bool {
+        let stripped = line
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .trim_start_matches("📚")
+            .trim()
+            .trim_matches('*')
+            .trim();
+        stripped.eq_ignore_ascii_case("sumber:") || stripped.eq_ignore_ascii_case("sumber")
+    };
+    let is_sumber_content_line = |line: &str| -> bool {
+        let stripped = line
+            .trim()
+            .trim_start_matches("📚")
+            .trim()
+            .trim_matches('*')
+            .trim()
+            .to_ascii_lowercase();
+        stripped.starts_with("sumber:") && stripped.len() > "sumber:".len()
+    };
+    for (idx, line) in raw_lines.iter().enumerate() {
+        if is_standalone_sumber_header(line) {
+            let next_non_empty = raw_lines[idx + 1..]
+                .iter()
+                .find(|l| !l.trim().is_empty())
+                .copied();
+            if next_non_empty.is_some_and(|n| is_sumber_content_line(n) || is_standalone_sumber_header(n)) {
+                continue;
+            }
+        }
+        let cleaned_line = if is_sumber_content_line(line) {
+            let trimmed = line.trim();
+            // Collapse accidental inline `📚 **Sumber:** Sumber:` or `Sumber: Sumber:`
+            trimmed
+                .replace("📚 **Sumber:** Sumber:", "📚 **Sumber:**")
+                .replace("📚 **Sumber:** **Sumber:**", "📚 **Sumber:**")
+                .replace("📚 Sumber: Sumber:", "📚 **Sumber:**")
+                .replace("📚 Sumber: 📚 Sumber:", "📚 **Sumber:**")
+        } else {
+            (*line).to_string()
+        };
+        deduped_lines.push(cleaned_line);
+    }
+    out = deduped_lines.join("\n");
     out = out
         .replace("📚 **Sumber:**\n\n📚 **Sumber:**", "📚 **Sumber:**")
         .replace("📚 **Sumber:**\n📚 **Sumber:**", "📚 **Sumber:**")
@@ -815,12 +889,12 @@ pub fn build_indonesian_puebi_and_logic_guardrail(for_assessment: bool) -> &'sta
    - Peluluhan K-T-S-P ("meN-" + kata dasar k/t/s/p + vokal) WAJIB luluh ("memengaruhi", "memesona", "menafsirkan", "mengonsumsi", "menerjemahkan", "menyukseskan"), KECUALI gugus konsonan ("mengkritik", "memproduksi", "memproses").
    - Huruf kapital dipakai untuk nama diri/geografi/bulan/hari/jabatan diikuti nama/sapaan ("Bapak, Ibu, Saudara, Anda"); nama jenis seperti "gula jawa", "pisang ambon", "kacang bogor" tetap huruf kecil.
    - Tanda baca: koma wajib sebelum konjungsi pertentangan intrakalimat ("melainkan", "sedangkan", "tetapi"), di belakang penghubung antarkalimat ("Oleh karena itu,", "Namun,"), serta sebelum "dan/atau" pada rincian >= 3 unsur; DILARANG koma sebelum "bahwa/agar/supaya/karena" jika anak kalimat setelah induk; DILARANG titik dua (":") tepat setelah kata kerja transitif/kopula ("adalah:", "meliputi:") di kalimat formal.
-   - Kosakata baku KBBI: gunakan "aktivasi", "aktivitas", "analisis", "apotek", "asesmen", "atlet", "capaian pembelajaran", "diagnosis", "efektivitas", "hakikat", "hipotesis", "izin", "jadwal", "karier", "kerangka", "kualitas", "konkret", "kreativitas", "metode", "nasihat", "nilai tempat", "objek", "praktik", "produksi", "produktivitas", "risiko", "sekadar", "sistem", "soal cerita", "subjek", "teknik", "mengubah", "memengaruhi", "menumbuhkan motivasi".
-   - DILARANG mengarang istilah/typo AI atau terjemahan kaku seperti "PELaksanaan", "aktifasi", "Menyalurkan motivasi", "masalah kata (story problem)", "Mengerjakan masalah menyelenggarakan...", "Tata Tertib Analisis Selanjutnya", "Capai Pembelajaran", "CP Capai", "Assesmen", "Skeletasi", "Gurunya:", "rumpun nilai", "rangkuman nilai", atau "produkkan".
+   - Kosakata baku KBBI: gunakan "aktivasi", "aktivitas", "analisis", "apotek", "asesmen", "atlet", "capaian pembelajaran", "diagnosis", "efektivitas", "hakikat", "hipotesis", "izin", "jadwal", "karier", "kerangka", "kualitas", "konkret", "kreativitas", "mayoritas", "metode", "nasihat", "nilai tempat", "objek", "pendekatan", "praktik", "produksi", "produktivitas", "risiko", "sekadar", "sistem", "soal cerita", "subjek", "teknik", "verbal", "mengubah", "memengaruhi", "menumbuhkan motivasi".
+   - DILARANG mengarang istilah/typo AI atau terjemahan kaku seperti "PELaksanaan", "CAPAian", "PENDEKARAN PEMAHAMAN BERMAKNA", "Stimulus Peminat", "Pemantik (Pertanyaan Memantik)", "rak rakannya", "visual atau verba", "Majoritas", "batu tangan atau tali keriting", "Tes/Tes Akhir Modul", "remedial pengayaan", "pinjaman melintang", "aktifasi", "Menyalurkan motivasi", "masalah kata (story problem)", "Mengerjakan masalah menyelenggarakan...", "Tata Tertib Analisis Selanjutnya", "Capai Pembelajaran", "CP Capai", "Assesmen", "Skeletasi", "Gurunya:", "rumpun nilai", "rangkuman nilai", atau "produkkan".
    - Khusus soal tata bahasa/PUEBI: JANGAN pernah membuat soal ambigu dengan 2 jawaban benar atau mengklaim kaidah PUEBI palsu!
 3. KONSISTENSI KURIKULUM MERDEKA, IDENTITAS SISTEM, BATAS KKTP & FORMAT PDF BERSIH:
-   - KONSISTENSI ALOKASI WAKTU, PENOMORAN, ATP, MAPEL & CERITA RPP/MODUL AJAR: Jika menyusun RPP/Modul Ajar: (1) VALIDASI MAPEL & SUMBER: pastikan Mata Pelajaran di Identitas Modul, Kode Modul (`MOD-MTK` vs `MOD-BIN`), Topik/Materi, dan Buku SIBI/referensi 100% cocok mapel & jenjang/fasenya — JANGAN mencampur mapel `Matematika` dengan topik `Teks Fiksi`, JANGAN mengutip buku PAUD/SMP/SMA atau materi Pecahan/Pra Aljabar jika topik berbeda, dan DILARANG merasionalisasi sumber yang salah dengan kalimat pembelaan (`meskipun mata pelajaran Matematika, konsep intrinsik...`); (2) DURASI PRESISI & PENOMORAN: cantumkan Alokasi Waktu Total (`70 menit (2 x 35 menit)`) cukup SEKALI di Identitas Modul, lalu pastikan rincian sub-menit pada SEMUA tahap (Pendahuluan, Inti, Penutup) dijumlahkan tepat sama dengan durasi tahap & total sesi (contoh: Pendahuluan 10 menit [5+5] + Inti 50 menit [15+20+15] + Penutup 10 menit [5+5] = 70 menit; DILARANG menulis `Pendahuluan (35 menit)` jika sub-kegiatannya hanya 20 menit, dan WAJIB tulis rincian menit pada Tahap Inti!), setiap sub-bagian memulai penomoran dari `1.`, serta pakai istilah Indonesia formal baku (`Pendahuluan`, `Kegiatan Inti`, `Praktik Terbimbing`, `Penutup`, `konflik`, `bantuan`, `kosakata`, `kolase` — BUKAN `Ini Atau Itu`, `Ujian Capai`, `ketataman hati`, `penyanyi cerita`, `intrigue`, `bantuans`, `vocab`, `Collage`); (3) bagian **Alur Tujuan Pembelajaran (ATP)** WAJIB berisi urutan bertahap tujuan belajar siswa (`1. Mengidentifikasi... -> 2. Menganalisis... -> 3. Menyajikan...`), BUKAN langkah administratif guru menyusun RPP; (4) DILARANG menulis himpunan bagian melebihi totalnya (`17 siswa aktif (termasuk 46 siswa butuh pendampingan...)`), selalu bedakan jumlah siswa di kelas diampu vs tingkat sekolah; (5) CONTOH SOAL NYATA (ANTI-PLACEHOLDER): DILARANG menulis contoh soal kosong seperti `[Teks Cerita Singkat]`, `A. B. C. D.`, atau `Kunci Jawaban: A` tanpa isi nyata! Tulis stimulus/teks singkat otentik dengan nama tokoh 100% konsisten, opsi A–D lengkap, kunci jawaban + alasan, dan huruf kapital di awal deskripsi rubrik (`0: Belum...`). Cantumkan `📚 **Sumber:**` CUKUP SATU KALI di akhir dokumen dan DILARANG menulis catatan meta-verifikasi prompt di akhir jawaban (`*Catatan: Semua komponen di atas telah diverifikasi...*`).
-   - KOHERENSI INDIKATOR vs CONTOH SOAL MATEMATIKA: Contoh soal pada materi dan LKPD WAJIB 100% sesuai teknik pada Indikator! Jika indikator berbunyi "tanpa penukaran/menyimpan", pastikan penjumlahan setiap angka seletak <= 9 (misal `2.341 + 1.425`). Jika indikator berbunyi "tanpa pinjaman/meminjam", pastikan tiap angka yang dikurangi >= angka pengurang di seluruh nilai tempat (misal `7.580 - 2.450`). Sebaliknya jika menggunakan contoh dengan menyimpan/meminjam, ubah bunyi indikator menjadi "dengan teknik menyimpan/meminjam" agar tidak kontradiktif.
+   - KONSISTENSI ALOKASI WAKTU, PENOMORAN, ATP, MAPEL & CERITA RPP/MODUL AJAR: Jika menyusun RPP/Modul Ajar: (1) VALIDASI MAPEL & SUMBER: pastikan Mata Pelajaran di Identitas Modul, Kode Modul (`MOD-MTK` vs `MOD-BIN`), Topik/Materi, dan Buku SIBI/referensi 100% cocok mapel, sub-topik, & jenjang/fasenya — JANGAN mencampur mapel `Matematika` dengan topik `Teks Fiksi`, JANGAN mengutip buku PAUD/TK (`Dasar-Dasar Literasi, Matematika, Sains...`), buku SMP/SMA, atau materi sub-topik lain (seperti `Perkalian dan Pembagian Pecahan` pada modul `Penjumlahan dan Pengurangan`), dan DILARANG merasionalisasi sumber yang salah; (2) DURASI PRESISI & PENOMORAN: cantumkan Alokasi Waktu Total (`70 menit (2 x 35 menit)`) cukup SEKALI di Identitas Modul, pastikan rincian sub-menit pada SEMUA tahap (Pendahuluan, Inti, Penutup) dijumlahkan tepat sama dengan durasi tahap & total sesi, setiap sub-bagian memulai penomoran dari `1.`, serta gunakan judul baku (`CAPAIAN PEMBELAJARAN (CP)`, `PEMAHAMAN BERMAKNA`, `Stimulus Pembelajaran`, `Pertanyaan Pemantik`, `Teknik: Tes Tertulis Akhir Modul`); (3) bagian **Alur Tujuan Pembelajaran (ATP)** WAJIB berisi urutan bertahap tujuan belajar siswa (`1. Mengidentifikasi... -> 2. Menganalisis... -> 3. Menyajikan...`), BUKAN langkah administratif guru menyusun RPP; (4) DATA SISWA AT-RISK AKURAT: hanya kutip jumlah siswa unik At-Risk yang sesuai rombel target modul ini (DILARANG mengutip total alert mentah atau angka agregat lintas rombel seolah berada di satu rombel, dan DILARANG menulis himpunan bagian melebihi totalnya); (5) RUBRIK & KKTP KONSISTEN: jika rubrik berjudul `Skor 0–4`, WAJIB sertakan 5 baris lengkap (`4, 3, 2, 1, 0`) atau gunakan `Skor 1–4` bila 4 baris (`4, 3, 2, 1`), awali setiap deskripsi rubrik dengan huruf kapital, dan pada tindak lanjut KKTP `< 70` tulis **remedial / pendampingan khusus** (DILARANG menulis kontradiksi `"remedial pengayaan"` — pengayaan hanya untuk peserta didik tuntas `≥ 70`); (6) CONTOH SOAL NYATA, REALISTIS & BERVARIASI: DILARANG menulis placeholder (`[Teks Cerita Singkat]`, `A. B. C. D.`), variasikan kunci jawaban antar soal (jangan semua `A`), dan jika soal memakai konteks uang WAJIB pakai satuan `Rp` dengan nominal wajar Indonesia (mis. `Rp50.000` dan `Rp23.500`, BUKAN `"500 uang saku"` atau `"harga buku 235"`). Tulis sitasi `📚 **Sumber:** ...` CUKUP SATU BARIS di akhir dokumen (JANGAN buat heading terpisah `### 📚 Sumber:` di atasnya sehingga terjadi `Sumber: Sumber:`), dan DILARANG menulis catatan meta-verifikasi sistem di akhir jawaban.
+   - KOHERENSI SKALA BILANGAN, DIFERENSIASI & TEKNIK HITUNG MATEMATIKA: (1) Sesuaikan cakupan bilangan dengan Fase Kurikulum Merdeka BSKAP No. 032/H/KR/2024: Fase A (Kelas I–II) bilangan cacah sampai 100; Fase B (Kelas III–IV / Paket A Kelas IV) **bilangan cacah sampai 10.000** (BUKAN "bilangan bulat hingga ratusan ribu"); Fase C (Kelas V–VI) bilangan cacah sampai 1.000.000. (2) TANGGA DIFERENSIASI HARUS MONOTON NAIK (`Remedial < Standar ≤ Pengayaan`): contoh untuk Paket A Kelas IV, Remedial memakai bilangan cacah 2–3 angka sederhana tanpa menyimpan/meminjam (mis. `24 + 15` atau `125 + 114`, BUKAN mundur drastis ke satu digit `3 + 4`) dengan alat peraga konkret lazim (*blok nilai tempat / balok Dienes, kartu bilangan, lidi, atau garis bilangan* — BUKAN *"batu tangan"* atau *"tali keriting"*); Standar sampai `10.000`; Pengayaan soal cerita 2–3 langkah pada rentang ribuan hingga `10.000` (DILARANG rentang pengayaan lebih kecil dari standar seperti `500 + 200 - 100` ketika standar `10.000`!). (3) VERIFIKASI TEKNIK MENYIMPAN/MEMINJAM PER NILAI TEMPAT: Sebelum menulis alasan/pembahasan operasi hitung, cek SETIAP nilai tempat (satuan, puluhan, ratusan, ribuan) dari kanan ke kiri! Untuk pengurangan `a - b`, HANYA boleh disebut "tanpa meminjam" jika SEMUA digit atas >= digit bawah pada seluruh nilai tempat (mis. `587 - 235`). Jika ada satu saja digit atas < digit bawah (seperti `500 - 235` di mana satuan `0 < 5` dan puluhan `0 < 3`), WAJIB jelaskan **teknik meminjam / penukaran nilai tempat** secara tepat (`500 = 4 ratusan + 9 puluhan + 10 satuan`, lalu `10 - 5 = 5`, `9 - 3 = 6`, `4 - 2 = 2` → `265`) — DILARANG KERAS mengklaim "tidak memerlukan pinjaman"! (4) DILARANG membungkus ekspresi aritmetika biasa (`500 + 200 - 100`, `24 + 15`) atau frasa biasa (`Diketahui ... Dicari ...`) dengan backtick Markdown agar operator tidak terputus di PDF.
    - DILARANG mencampur istilah Kurikulum 2013 (K-13): JANGAN menulis "Kompetensi Dasar (KD)", "KD Inti", "KD-4", "KI/KD", atau "KKM (Kriteria Ketuntasan Minimal)" di dalam dokumen Kurikulum Merdeka. Gunakan secara konsisten: "Capaian Pembelajaran (CP)", "Tujuan Pembelajaran (TP)", "Alur Tujuan Pembelajaran (ATP)", dan "KKTP (Kriteria Ketercapaian Tujuan Pembelajaran)".
    - IDENTITAS SISTEM RESMI: Seluruh dokumen & sumber belajar platform ini merujuk ke "LMS Akselerasi Edu" dan asistennya "Akselerasi Edu AI" (huruf I kapital, BUKAN `Al`). DILARANG KERAS menulis nama lama "SchoolOS" atau "LMS SchoolOS".
    - BATAS NILAI KETUNTASAN TANPA CELAH (CLOSED INTERVAL): Jika menetapkan ambang ketuntasan (misal 70 atau 75), WAJIB pakai tanda pertidaksamaan tegas tanpa celah: "Skor ≥ 70 (70 ke atas): CP Tercapai / Tuntas KKTP" dan "Skor < 70 (di bawah 70): Perlu Intervensi / EWS Remedial". JANGAN menulis "di atas 70" dan "di bawah 70" secara ambigu!
@@ -828,8 +902,8 @@ pub fn build_indonesian_puebi_and_logic_guardrail(for_assessment: bool) -> &'sta
     } else {
         r#"### GUARDRAIL KAIDAH PUEBI / EYD EDISI V, KURIKULUM MERDEKA & FORMAT BERSIH:
 - Patuhi 100% pedoman EYD Edisi V & KBBI (jangan mengarang aturan tata bahasa): bedakan kata depan "di/ke/dari" (terpisah) vs imbuhan "di-/ke-" (serangkai); pisahkan partikel "pun" kecuali 12 kata hubung padu; terapkan peluluhan K-T-S-P ("memengaruhi", "memesona", "menerjemahkan", "mengonsumsi"); gunakan kosakata baku ("aktivasi", "aktivitas", "analisis", "asesmen", "efektivitas", "produktivitas", "produksi", "praktik", "risiko", "sistem", "soal cerita", "kualitas", "teknik", "objek", "metode", "izin", "nasihat", "jadwal", "sekadar", "mengubah", "menumbuhkan motivasi").
-- Jangan menulis typo/istilah palsu atau terjemahan mentah seperti "PELaksanaan", "aktifasi", "Menyalurkan motivasi", "masalah kata (story problem)", "Tata Tertib Analisis Selanjutnya", "produkkan", "komarasi", "efektifitas", "produktifitas", "mengklafisikasikan", "Capai Pembelajaran", "Assesmen", "Skeletasi", "Gurunya:", "rumpun nilai", atau "rangkuman nilai".
-- Untuk Modul Ajar / RPP: pastikan Mapel Identitas & Sumber SIBI cocok 100% dengan topik & jenjangnya (jangan kutip buku SMA Matematika untuk Bahasa Indonesia SD); ATP harus berisi urutan tujuan belajar siswa (bukan langkah guru menyusun RPP); cantumkan durasi total cukup sekali di Identitas Modul dan pastikan sub-menit kegiatan cocok 100%, penomoran mulai `1.`; jaga konsistensi nama tokoh bacaan dari awal sampai akhir (tanpa salah ketik nama seperti `Mimi` vs `Miku`), huruf kapital di awal deskripsi rubrik skor `0-4`, tanda kutip berpasangan lengkap, serta contoh soal Matematika sesuai indikatornya.
+- Jangan menulis typo/istilah palsu atau terjemahan mentah seperti "PELaksanaan", "CAPAian", "PENDEKARAN PEMAHAMAN BERMAKNA", "Stimulus Peminat", "rak rakannya", "visual atau verba", "Majoritas", "batu tangan atau tali keriting", "Tes/Tes Akhir Modul", "remedial pengayaan", "pinjaman melintang", "aktifasi", "Menyalurkan motivasi", "masalah kata (story problem)", "Tata Tertib Analisis Selanjutnya", "produkkan", "komarasi", "efektifitas", "produktifitas", "mengklafisikasikan", "Capai Pembelajaran", "Assesmen", "Skeletasi", "Gurunya:", "rumpun nilai", atau "rangkuman nilai".
+- Untuk Modul Ajar / RPP: pastikan Mapel Identitas, sub-topik & Sumber SIBI cocok 100% dengan topik & jenjangnya (jangan kutip buku PAUD/SMP/SMA atau materi Pecahan untuk modul Penjumlahan/Pengurangan); ATP harus berisi urutan tujuan belajar siswa; pastikan tangga skala bilangan diferensiasi monoton naik sesuai fase (`Remedial < Standar ≤ Pengayaan`), cek teknik menyimpan/meminjam per nilai tempat (contoh `500 - 235` wajib memakai teknik meminjam!), gunakan nominal Rupiah wajar jika memakai uang, tulis rubrik `Skor 0–4` lengkap 5 baris (atau `Skor 1–4` untuk 4 baris), serta cantumkan sitasi `📚 **Sumber:**` cukup satu baris tanpa heading ganda.
 - Gunakan istilah Kurikulum Merdeka (CP, TP, ATP, KKTP; JANGAN campur KD atau KKM), merek resmi "LMS Akselerasi Edu" dan "Akselerasi Edu AI" (bukan "SchoolOS" atau "Akselerasi Edu Al"), batas nilai tegas (`≥` vs `<`), serta simbol matematika Unicode bersih tanpa tag HTML `<br>` atau kode LaTeX mentah (`\dots`, `$...$`)."#
     }
 }
@@ -5383,6 +5457,29 @@ mod tests {
         assert!(normalized.contains("📚 **Sumber:** Akselerasi Edu"));
         assert!(!normalized.contains("SchoolOS"));
         assert!(!normalized.contains("\\dots"));
+    }
+
+    #[test]
+    fn normalizes_rpp_v2_typos_and_duplicate_sumber_headers() {
+        let input = "✅ CAPAian PEMBELAJARAN (CP)\n\
+            💡 PENDEKARAN PEMAHAMAN BERMAKNA\n\
+            Stimulus Peminat: Pak Budi merapikan buku di rak rakannya dengan penyajian visual atau verba.\n\
+            Majoritas siswa pakai batu tangan atau tali keriting.\n\
+            Teknik: Tes/Tes Akhir Modul. Tindak lanjut: remedial pengayaan.\n\
+            Alasan: tidak memerlukan pinjaman melintang.\n\n\
+            ### 📚 Sumber:\n\n\
+            📚 **Sumber:** Kurikulum Merdeka BSKAP";
+        let normalized = normalize_ai_indonesian_typos(input);
+        assert!(normalized.contains("CAPAIAN PEMBELAJARAN (CP)"));
+        assert!(normalized.contains("💡 PEMAHAMAN BERMAKNA"));
+        assert!(normalized.contains("Stimulus Pembelajaran:"));
+        assert!(normalized.contains("rak bukunya"));
+        assert!(normalized.contains("visual atau verbal."));
+        assert!(normalized.contains("Mayoritas siswa pakai blok nilai tempat atau kartu bilangan."));
+        assert!(normalized.contains("Teknik: Tes Tertulis Akhir Modul."));
+        assert!(!normalized.contains("remedial pengayaan"));
+        assert!(!normalized.contains("pinjaman melintang"));
+        assert_eq!(normalized.matches("Sumber:").count(), 1);
     }
 
     #[test]
