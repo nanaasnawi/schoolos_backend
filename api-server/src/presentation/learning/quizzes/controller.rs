@@ -1088,10 +1088,28 @@ async fn update(
         .unwrap_or(false);
 
     crate::presentation::learning::grade_sync::ensure_grade_sync_schema(&ctx.pool).await;
+    let sanitized_title = match payload.title {
+        Some(raw) => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(ApiError::new(
+                    school_core::common::error::ApplicationError::Domain(
+                        school_core::common::error::DomainError::Validation(
+                            "Judul kuis/ujian tidak boleh kosong".to_string(),
+                        ),
+                    ),
+                    &req_ctx.request_id,
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
     let normalized_cat = payload.assessment_category.as_deref().map(|c| {
         crate::presentation::learning::grade_sync::normalize_assessment_category(
             Some(c),
-            payload.title.as_deref(),
+            sanitized_title.as_deref(),
         )
     });
 
@@ -1161,7 +1179,7 @@ async fn update(
         WHERE id = $19 AND tenant_id = $20 AND deleted_at IS NULL
         "#
     )
-    .bind(payload.title)
+    .bind(sanitized_title)
     .bind(payload.description)
     .bind(payload.duration_minutes)
     .bind(payload.passing_score)
