@@ -807,9 +807,9 @@ pub async fn extend_time(
         r#"
         UPDATE quizzes
         SET end_at = $1,
-            duration_minutes = CASE
-                WHEN COALESCE(duration_minutes, 0) > 0 THEN duration_minutes + $4
-                ELSE duration_minutes
+            time_limit_minutes = CASE
+                WHEN COALESCE(time_limit_minutes, 0) > 0 THEN time_limit_minutes + $4
+                ELSE time_limit_minutes
             END,
             token_expires_at = CASE WHEN token_expires_at IS NOT NULL THEN $1 ELSE NULL END,
             status = CASE
