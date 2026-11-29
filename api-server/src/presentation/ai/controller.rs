@@ -33,6 +33,8 @@ pub struct GenerateAiContentRequest {
     pub mode: String, // "INFOGRAPHIC" | "ARTICLE" | "ASSIGNMENT" | "QUIZ"
     pub topic: String,
     pub grade_level: Option<String>,
+    #[serde(default)]
+    pub subject_id: Option<Uuid>,
     pub subject_name: Option<String>,
     pub num_questions: Option<usize>,
     pub num_mcq: Option<usize>,
@@ -244,10 +246,79 @@ async fn generate_image(
     )))
 }
 
+fn extract_assessment_topic_keywords(clean_topic: &str, subject: &str) -> Vec<String> {
+    const STOPWORDS: &[&str] = &[
+        "kurikulum", "merdeka", "kompetensi", "pembelajaran", "materi", "semester",
+        "ulangan", "ujian", "evaluasi", "asesmen", "sumatif", "formatif", "tengah",
+        "akhir", "harian", "bulanan", "tahun", "ajaran", "kelas", "paket", "setara",
+        "kesetaraan", "umum", "dasar", "lanjut", "tingkat", "bagian", "cakupan",
+        "terakhir", "bulan", "minggu", "rangkuman", "ringkasan", "soal", "butir",
+        "kuis", "tugas", "siswa", "peserta", "didik", "belajar", "bab", "topik",
+        "tentang", "untuk", "dalam", "dengan", "pada", "yang", "dari", "atau",
+        "pelajaran", "mata", "modul", "ajar", "latihan", "praktik", "praktek",
+    ];
+
+    let subj_lower = subject.trim().to_ascii_lowercase();
+    let subject_allows_indonesia = subj_lower.contains("indonesia")
+        || subj_lower.contains("sejarah")
+        || subj_lower.contains("ppkn")
+        || subj_lower.contains("pancasila")
+        || subj_lower.contains("ips")
+        || subj_lower.contains("geografi");
+
+    let mut seen = std::collections::HashSet::new();
+    let mut words: Vec<String> = clean_topic
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|w| w.trim().to_ascii_lowercase())
+        .filter(|w| w.len() >= 4)
+        .filter(|w| !STOPWORDS.contains(&w.as_str()))
+        .filter(|w| subject_allows_indonesia || w != "indonesia")
+        .filter(|w| !w.chars().all(|c| c.is_ascii_digit()))
+        .filter(|w| seen.insert(w.clone()))
+        .collect();
+
+    words.sort_by(|a, b| b.len().cmp(&a.len()));
+    words
+}
+
+fn material_row_matches_subject_and_grade(
+    row_subject_id: Option<Uuid>,
+    requested_subject_id: Option<Uuid>,
+    row_subject_name: &str,
+    title: &str,
+    class_name: &str,
+    effective_subject: &str,
+    grade: &str,
+    clean_topic: &str,
+) -> bool {
+    if let (Some(req_id), Some(row_id)) = (requested_subject_id, row_subject_id) {
+        if req_id != row_id {
+            return false;
+        }
+    } else if !source_subject_matches_effective(row_subject_name, title, effective_subject) {
+        return false;
+    }
+
+    let grade_meta = if class_name.trim().is_empty() {
+        title.to_string()
+    } else {
+        format!("{title} {class_name}")
+    };
+    if !book_grade_band_compatible(&grade_meta, grade, clean_topic) {
+        return false;
+    }
+    if math_or_topic_conflicts(title, clean_topic) {
+        return false;
+    }
+    true
+}
+
 async fn fetch_grounded_material_context_for_generation(
     pool: &sqlx::PgPool,
     tenant_id: Uuid,
+    subject_id: Option<Uuid>,
     subject: &str,
+    grade: &str,
     clean_topic: &str,
     material_ids: Option<&[Uuid]>,
     source_materials: Option<&[String]>,
@@ -262,23 +333,53 @@ async fn fetch_grounded_material_context_for_generation(
         lines.push(format!("Periode Materi: {period}"));
     }
 
+    let filter_rows = |rows: Vec<sqlx::postgres::PgRow>| -> Vec<sqlx::postgres::PgRow> {
+        rows.into_iter()
+            .filter(|r| {
+                let title: String = r.try_get("title").unwrap_or_default();
+                let row_subj: String = r.try_get("subject_name").unwrap_or_default();
+                let class_name: String = r.try_get("class_name").unwrap_or_default();
+                let row_subj_id: Option<Uuid> = r.try_get("subject_id").ok().flatten();
+                material_row_matches_subject_and_grade(
+                    row_subj_id,
+                    subject_id,
+                    &row_subj,
+                    &title,
+                    &class_name,
+                    subject,
+                    grade,
+                    clean_topic,
+                )
+            })
+            .take(6)
+            .collect()
+    };
+
     let mut mat_rows = if let Some(ids) = material_ids.filter(|v| !v.is_empty()) {
-        sqlx::query(
+        let raw_rows = sqlx::query(
             r#"
-            SELECT m.title, COALESCE(m.description, '') AS description
+            SELECT
+                m.title,
+                COALESCE(m.description, '') AS description,
+                COALESCE(s.name, '') AS subject_name,
+                COALESCE(c.name, '') AS class_name,
+                m.subject_id
             FROM learning_materials m
+            LEFT JOIN subjects s ON s.id = m.subject_id
+            LEFT JOIN classes c ON c.id = m.class_id AND c.deleted_at IS NULL
             WHERE m.tenant_id = $1
               AND m.deleted_at IS NULL
               AND m.id = ANY($2)
             ORDER BY m.updated_at DESC
-            LIMIT 6
+            LIMIT 12
             "#,
         )
         .bind(tenant_id)
         .bind(ids)
         .fetch_all(pool)
         .await
-        .unwrap_or_default()
+        .unwrap_or_default();
+        filter_rows(raw_rows)
     } else {
         Vec::new()
     };
@@ -289,18 +390,25 @@ async fn fetch_grounded_material_context_for_generation(
                 .iter()
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty())
-                .take(8)
+                .take(12)
                 .collect();
             if !clean_titles.is_empty() {
-                mat_rows = sqlx::query(
+                let raw_rows = sqlx::query(
                     r#"
-                    SELECT m.title, COALESCE(m.description, '') AS description
+                    SELECT
+                        m.title,
+                        COALESCE(m.description, '') AS description,
+                        COALESCE(s.name, '') AS subject_name,
+                        COALESCE(c.name, '') AS class_name,
+                        m.subject_id
                     FROM learning_materials m
+                    LEFT JOIN subjects s ON s.id = m.subject_id
+                    LEFT JOIN classes c ON c.id = m.class_id AND c.deleted_at IS NULL
                     WHERE m.tenant_id = $1
                       AND m.deleted_at IS NULL
                       AND m.title = ANY($2)
                     ORDER BY m.updated_at DESC
-                    LIMIT 6
+                    LIMIT 12
                     "#,
                 )
                 .bind(tenant_id)
@@ -308,37 +416,122 @@ async fn fetch_grounded_material_context_for_generation(
                 .fetch_all(pool)
                 .await
                 .unwrap_or_default();
+                mat_rows = filter_rows(raw_rows);
             }
         }
     }
 
     if mat_rows.is_empty() {
-        let keyword = clean_topic
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| w.len() >= 4)
-            .max_by_key(|w| w.len())
-            .unwrap_or(subject);
-        let subj_like = format!("%{}%", subject.trim());
-        let kw_like = format!("%{}%", keyword.trim());
-        mat_rows = sqlx::query(
-            r#"
-            SELECT m.title, COALESCE(m.description, '') AS description
-            FROM learning_materials m
-            LEFT JOIN subjects s ON s.id = m.subject_id
-            WHERE m.tenant_id = $1
-              AND m.deleted_at IS NULL
-              AND m.is_active = true
-              AND (m.title ILIKE $2 OR m.description ILIKE $2 OR s.name ILIKE $3)
-            ORDER BY CASE WHEN m.title ILIKE $2 THEN 0 ELSE 1 END, m.updated_at DESC
-            LIMIT 4
-            "#,
-        )
-        .bind(tenant_id)
-        .bind(&kw_like)
-        .bind(&subj_like)
-        .fetch_all(pool)
-        .await
-        .unwrap_or_default();
+        let subj_root = subject.split('(').next().unwrap_or(subject).trim();
+        let has_specific_subject = !subj_root.is_empty() && !subj_root.eq_ignore_ascii_case("umum");
+        let keywords = extract_assessment_topic_keywords(clean_topic, subject);
+        let kw_like = keywords
+            .first()
+            .map(|k| format!("%{k}%"))
+            .unwrap_or_default();
+        let subj_like = if has_specific_subject {
+            format!("%{subj_root}%")
+        } else {
+            String::new()
+        };
+
+        // Strict subject-isolated fallback: NEVER pull materials from unrelated subjects via loose description ILIKE
+        let raw_rows = if let Some(req_sid) = subject_id {
+            sqlx::query(
+                r#"
+                SELECT
+                    m.title,
+                    COALESCE(m.description, '') AS description,
+                    COALESCE(s.name, '') AS subject_name,
+                    COALESCE(c.name, '') AS class_name,
+                    m.subject_id
+                FROM learning_materials m
+                LEFT JOIN subjects s ON s.id = m.subject_id
+                LEFT JOIN classes c ON c.id = m.class_id AND c.deleted_at IS NULL
+                WHERE m.tenant_id = $1
+                  AND m.deleted_at IS NULL
+                  AND m.is_active = true
+                  AND (m.subject_id = $2 OR ($3 <> '' AND s.name ILIKE $3))
+                ORDER BY
+                  CASE WHEN m.subject_id = $2 THEN 0 ELSE 1 END,
+                  CASE
+                    WHEN $4 <> '' AND m.title ILIKE $4 THEN 0
+                    WHEN $4 <> '' AND m.description ILIKE $4 THEN 1
+                    ELSE 2
+                  END,
+                  m.updated_at DESC
+                LIMIT 16
+                "#,
+            )
+            .bind(tenant_id)
+            .bind(req_sid)
+            .bind(&subj_like)
+            .bind(&kw_like)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default()
+        } else if has_specific_subject {
+            sqlx::query(
+                r#"
+                SELECT
+                    m.title,
+                    COALESCE(m.description, '') AS description,
+                    COALESCE(s.name, '') AS subject_name,
+                    COALESCE(c.name, '') AS class_name,
+                    m.subject_id
+                FROM learning_materials m
+                LEFT JOIN subjects s ON s.id = m.subject_id
+                LEFT JOIN classes c ON c.id = m.class_id AND c.deleted_at IS NULL
+                WHERE m.tenant_id = $1
+                  AND m.deleted_at IS NULL
+                  AND m.is_active = true
+                  AND s.name ILIKE $2
+                ORDER BY
+                  CASE
+                    WHEN $3 <> '' AND m.title ILIKE $3 THEN 0
+                    WHEN $3 <> '' AND m.description ILIKE $3 THEN 1
+                    ELSE 2
+                  END,
+                  m.updated_at DESC
+                LIMIT 16
+                "#,
+            )
+            .bind(tenant_id)
+            .bind(&subj_like)
+            .bind(&kw_like)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default()
+        } else if !kw_like.is_empty() {
+            sqlx::query(
+                r#"
+                SELECT
+                    m.title,
+                    COALESCE(m.description, '') AS description,
+                    COALESCE(s.name, '') AS subject_name,
+                    COALESCE(c.name, '') AS class_name,
+                    m.subject_id
+                FROM learning_materials m
+                LEFT JOIN subjects s ON s.id = m.subject_id
+                LEFT JOIN classes c ON c.id = m.class_id AND c.deleted_at IS NULL
+                WHERE m.tenant_id = $1
+                  AND m.deleted_at IS NULL
+                  AND m.is_active = true
+                  AND m.title ILIKE $2
+                ORDER BY m.updated_at DESC
+                LIMIT 8
+                "#,
+            )
+            .bind(tenant_id)
+            .bind(&kw_like)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        mat_rows = filter_rows(raw_rows);
     }
 
     let mut total_excerpt_chars = 0usize;
@@ -372,6 +565,11 @@ async fn fetch_grounded_material_context_for_generation(
                 .iter()
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
+                .filter(|s| {
+                    source_subject_matches_effective("", s, subject)
+                        && book_grade_band_compatible(s, grade, clean_topic)
+                        && !math_or_topic_conflicts(s, clean_topic)
+                })
                 .take(10)
                 .collect::<Vec<_>>()
                 .join("; ");
@@ -413,7 +611,7 @@ async fn generate_content(
 
     let grade = payload.grade_level.as_deref().unwrap_or("Kelas 5 SD");
     let subject = payload.subject_name.as_deref().unwrap_or("Umum");
-    let num_q = payload.num_questions.unwrap_or(5).clamp(1, 15);
+    let num_q = payload.num_questions.unwrap_or(5).clamp(1, 50);
     let diff = payload.difficulty.as_deref().unwrap_or("Sedang");
     let include_images = payload.include_images.unwrap_or(true);
 
@@ -490,7 +688,9 @@ async fn generate_content(
             let material_context = fetch_grounded_material_context_for_generation(
                 &ctx.pool,
                 req_ctx.tenant_id,
+                payload.subject_id,
                 subject,
+                grade,
                 &clean_topic,
                 payload.material_ids.as_deref(),
                 payload.source_materials.as_deref(),
@@ -572,7 +772,9 @@ async fn generate_content(
             let material_context = fetch_grounded_material_context_for_generation(
                 &ctx.pool,
                 req_ctx.tenant_id,
+                payload.subject_id,
                 subject,
+                grade,
                 &clean_topic,
                 payload.material_ids.as_deref(),
                 payload.source_materials.as_deref(),
@@ -811,6 +1013,20 @@ fn infer_effective_subject_from_question(question: &str, fallback_subject: &str)
     fallback_subject.to_string()
 }
 
+fn token_matches_grade_num(tok: &str, nums: &[&str]) -> bool {
+    if nums.contains(&tok) {
+        return true;
+    }
+    // Support class section suffixes like "4a", "7b", "10a", "12b"
+    if tok.len() >= 2 && tok.as_bytes().last().map(|b| b.is_ascii_alphabetic()).unwrap_or(false) {
+        let prefix = &tok[..tok.len() - 1];
+        if prefix.chars().all(|c| c.is_ascii_digit()) && nums.contains(&prefix) {
+            return true;
+        }
+    }
+    false
+}
+
 fn book_grade_band_compatible(title_or_meta: &str, grade: &str, question: &str) -> bool {
     let target = format!("{grade} {question}").to_ascii_lowercase();
     let lower = title_or_meta.to_ascii_lowercase();
@@ -826,7 +1042,7 @@ fn book_grade_band_compatible(title_or_meta: &str, grade: &str, question: &str) 
     let has_token = |toks: &[&str], needle: &str| toks.iter().any(|t| *t == needle);
     let has_pair = |toks: &[&str], first: &str, seconds: &[&str]| {
         toks.windows(2)
-            .any(|w| w[0] == first && seconds.contains(&w[1]))
+            .any(|w| w[0] == first && token_matches_grade_num(w[1], seconds))
     };
 
     let elem_nums = ["i", "ii", "iii", "iv", "v", "vi", "1", "2", "3", "4", "5", "6"];
@@ -839,6 +1055,20 @@ fn book_grade_band_compatible(title_or_meta: &str, grade: &str, question: &str) 
         || has_pair(&target_tokens, "kelas", &elem_nums)
         || has_token(&target_tokens, "sd")
         || has_token(&target_tokens, "mi");
+
+    let is_junior_target = has_pair(&target_tokens, "paket", &["b"])
+        || has_pair(&target_tokens, "setara", &["smp", "mts"])
+        || has_pair(&target_tokens, "fase", &["d"])
+        || has_pair(&target_tokens, "kelas", &junior_nums)
+        || has_token(&target_tokens, "smp")
+        || has_token(&target_tokens, "mts");
+
+    let is_senior_target = has_pair(&target_tokens, "paket", &["c"])
+        || has_pair(&target_tokens, "setara", &["sma", "smk", "ma"])
+        || has_pair(&target_tokens, "fase", &["e", "f"])
+        || has_pair(&target_tokens, "kelas", &senior_nums)
+        || has_token(&target_tokens, "sma")
+        || has_token(&target_tokens, "smk");
 
     // Reject PAUD / Fase Fondasi guides when targeting SD/SMP/SMA or Paket A/B/C
     let is_paud_book = lower.contains("fase fondasi")
@@ -854,44 +1084,149 @@ fn book_grade_band_compatible(title_or_meta: &str, grade: &str, question: &str) 
         return false;
     }
 
-    if is_elementary_target {
-        let higher_nums = ["vii", "viii", "ix", "x", "xi", "xii", "7", "8", "9", "10", "11", "12"];
+    let doc_is_elementary = has_pair(&tokens, "kelas", &elem_nums)
+        || has_pair(&tokens, "fase", &["a", "b", "c"])
+        || has_pair(&tokens, "paket", &["a"])
+        || has_token(&tokens, "sd")
+        || has_token(&tokens, "mi");
+
+    let doc_is_junior = has_pair(&tokens, "kelas", &junior_nums)
+        || has_pair(&tokens, "fase", &["d"])
+        || has_pair(&tokens, "paket", &["b"])
+        || has_token(&tokens, "smp")
+        || has_token(&tokens, "mts");
+
+    let doc_is_senior = has_pair(&tokens, "kelas", &senior_nums)
+        || has_pair(&tokens, "fase", &["e", "f"])
+        || has_pair(&tokens, "paket", &["c"])
+        || has_token(&tokens, "sma")
+        || has_token(&tokens, "smk")
+        || has_token(&tokens, "ma");
+
+    if is_elementary_target && !is_junior_target && !is_senior_target {
         let advanced_math_topics = [
             "pra aljabar", "aljabar", "trigonometri", "kalkulus", "logaritma",
             "matriks", "integral", "turunan", "vektor", "persamaan kuadrat", "pythagoras",
         ];
-        if has_pair(&tokens, "kelas", &higher_nums)
-            || has_pair(&tokens, "fase", &["d", "e", "f"])
-            || has_pair(&tokens, "paket", &["b", "c"])
-            || has_token(&tokens, "smp")
-            || has_token(&tokens, "mts")
-            || has_token(&tokens, "sma")
-            || has_token(&tokens, "smk")
-            || has_token(&tokens, "ma")
+        if doc_is_junior
+            || doc_is_senior
             || advanced_math_topics.iter().any(|t| lower.contains(t))
         {
             return false;
         }
-    }
-
-    let is_junior_target = has_pair(&target_tokens, "paket", &["b"])
-        || has_pair(&target_tokens, "setara", &["smp", "mts"])
-        || has_pair(&target_tokens, "fase", &["d"])
-        || has_pair(&target_tokens, "kelas", &junior_nums)
-        || has_token(&target_tokens, "smp")
-        || has_token(&target_tokens, "mts");
-    if is_junior_target {
-        if has_pair(&tokens, "kelas", &senior_nums)
-            || has_pair(&tokens, "fase", &["e", "f"])
-            || has_pair(&tokens, "paket", &["c"])
-            || has_token(&tokens, "sma")
-            || has_token(&tokens, "smk")
-        {
+    } else if is_junior_target && !is_elementary_target && !is_senior_target {
+        if doc_is_elementary || doc_is_senior {
+            return false;
+        }
+    } else if is_senior_target && !is_elementary_target && !is_junior_target {
+        if doc_is_elementary || doc_is_junior {
             return false;
         }
     }
 
     true
+}
+
+fn canonical_subject_family(name: &str) -> Option<&'static str> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "umum" || lower.contains("workstation") {
+        return None;
+    }
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_tok = |needle: &str| tokens.iter().any(|t| *t == needle);
+
+    // Check IPAS strictly BEFORE IPA / IPS
+    if has_tok("ipas") || lower.contains("alam dan sosial") {
+        return Some("ipas");
+    }
+    if lower.contains("matematika")
+        || has_tok("mtk")
+        || has_tok("math")
+        || lower.contains("aljabar")
+        || lower.contains("kalkulus")
+        || lower.contains("geometri")
+    {
+        return Some("matematika");
+    }
+    if lower.contains("inggris") || lower.contains("english") {
+        return Some("bahasa_inggris");
+    }
+    if lower.contains("cirebon")
+        || lower.contains("sunda")
+        || lower.contains("jawa")
+        || lower.contains("bahasa daerah")
+        || lower.contains("muatan lokal")
+        || has_tok("mulok")
+    {
+        return Some("bahasa_daerah");
+    }
+    if lower.contains("bahasa indonesia")
+        || lower.contains("b. indonesia")
+        || lower.contains("bhs indonesia")
+        || lower.contains("bhs. indonesia")
+        || lower.contains("sastra indonesia")
+        || has_tok("bindo")
+        || has_tok("bind")
+    {
+        return Some("bahasa_indonesia");
+    }
+    if has_tok("ppkn")
+        || has_tok("pkn")
+        || lower.contains("pancasila")
+        || lower.contains("kewarganegaraan")
+    {
+        return Some("ppkn");
+    }
+    if lower.contains("agama")
+        || has_tok("pai")
+        || has_tok("pabp")
+        || lower.contains("budi pekerti")
+        || lower.contains("akhlak")
+        || lower.contains("fiqih")
+        || lower.contains("fikih")
+    {
+        return Some("agama");
+    }
+    if lower.contains("fisika") {
+        return Some("fisika");
+    }
+    if lower.contains("kimia") {
+        return Some("kimia");
+    }
+    if lower.contains("biologi") {
+        return Some("biologi");
+    }
+    if has_tok("ipa") || lower.contains("ilmu pengetahuan alam") || has_tok("sains") || has_tok("science") {
+        return Some("ipa");
+    }
+    if lower.contains("sejarah") {
+        return Some("sejarah");
+    }
+    if lower.contains("geografi") {
+        return Some("geografi");
+    }
+    if lower.contains("ekonomi") {
+        return Some("ekonomi");
+    }
+    if lower.contains("sosiologi") {
+        return Some("sosiologi");
+    }
+    if has_tok("ips") || lower.contains("ilmu pengetahuan sosial") {
+        return Some("ips");
+    }
+    if has_tok("pjok") || has_tok("penjas") || lower.contains("jasmani") || lower.contains("olahraga") {
+        return Some("pjok");
+    }
+    if lower.contains("seni") || has_tok("sbdp") || has_tok("sbk") || lower.contains("prakarya") {
+        return Some("seni_prakarya");
+    }
+    if lower.contains("informatika") || has_tok("tik") || lower.contains("komputer") {
+        return Some("informatika");
+    }
+    None
 }
 
 fn source_subject_matches_effective(
@@ -904,57 +1239,91 @@ fn source_subject_matches_effective(
         return true;
     }
 
-    let eff_root = eff.split('(').next().unwrap_or(&eff).trim();
+    let eff_family = canonical_subject_family(&eff);
     let item_subj_clean = item_subject.trim().to_ascii_lowercase();
+
     if !item_subj_clean.is_empty() {
-        let item_subj_root = item_subj_clean
-            .split('(')
-            .next()
-            .unwrap_or(&item_subj_clean)
-            .trim();
-        let ipa_pair = eff_root.contains("ipa") && item_subj_root.contains("ipa");
-        if !ipa_pair
-            && !item_subj_root.contains(eff_root)
-            && !eff_root.contains(item_subj_root)
-        {
-            return false;
+        let item_family = canonical_subject_family(&item_subj_clean);
+        if let (Some(ef), Some(itf)) = (eff_family, item_family) {
+            if ef != itf {
+                return false;
+            }
+        } else {
+            let eff_root = eff.split('(').next().unwrap_or(&eff).trim();
+            let item_subj_root = item_subj_clean
+                .split('(')
+                .next()
+                .unwrap_or(&item_subj_clean)
+                .trim();
+            if item_subj_root != eff_root
+                && !item_subj_root.contains(eff_root)
+                && !eff_root.contains(item_subj_root)
+            {
+                return false;
+            }
+        }
+    } else if let Some(ef) = eff_family {
+        // Title-only validation: reject if title unmistakably names a different subject family
+        if let Some(title_family) = canonical_subject_family(item_title) {
+            if title_family != ef {
+                return false;
+            }
         }
     }
 
     let combined = format!("{item_subject} {item_title}").to_ascii_lowercase();
+    let combined_tokens: Vec<&str> = combined
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_tok = |needle: &str| combined_tokens.iter().any(|t| *t == needle);
 
-    let is_eff_math = eff.contains("matematika") || eff.contains("math");
-    let is_eff_indo = eff.contains("indonesia") || eff.contains("sastra");
-    let is_eff_ipa = eff.contains("ipa") || eff.contains("biologi") || eff.contains("fisika") || eff.contains("kimia");
-    let is_eff_english = eff.contains("inggris") || eff.contains("english");
-
-    if is_eff_math {
-        let conflicting = [
-            "bahasa indonesia", "teks fiksi", "unsur intrinsik", "fabel", "puisi", "pantun",
-            "ipa", "ipas", "ips", "fisika", "kimia", "biologi", "bahasa inggris",
-            "ppkn", "pendidikan pancasila",
-        ];
-        return !conflicting.iter().any(|c| combined.contains(c));
+    match eff_family {
+        Some("matematika") => {
+            let conflicting_phrases = [
+                "bahasa indonesia", "teks fiksi", "unsur intrinsik", "fabel", "puisi", "pantun",
+                "fisika", "kimia", "biologi", "bahasa inggris", "pendidikan pancasila",
+                "sejarah", "geografi", "sosiologi", "ekonomi", "pendidikan agama",
+            ];
+            let conflicting_toks = ["ipa", "ipas", "ips", "ppkn", "pkn", "pai", "pjok", "sbdp"];
+            !conflicting_phrases.iter().any(|c| combined.contains(c))
+                && !conflicting_toks.iter().any(|t| has_tok(t))
+        }
+        Some("bahasa_indonesia") => {
+            let conflicting_phrases = [
+                "matematika", "kalkulus", "aljabar", "geometri", "trigonometri", "bilangan cacah",
+                "fisika", "kimia", "biologi", "bahasa inggris", "pendidikan pancasila",
+                "geografi", "ekonomi", "sosiologi",
+            ];
+            let conflicting_toks = ["ipa", "ipas", "ips", "ppkn", "pkn", "pai", "pjok", "mtk"];
+            !conflicting_phrases.iter().any(|c| combined.contains(c))
+                && !conflicting_toks.iter().any(|t| has_tok(t))
+        }
+        Some("bahasa_inggris") => {
+            // If subject metadata already matched bahasa_inggris, allow; otherwise require English cue
+            if canonical_subject_family(&item_subj_clean) == Some("bahasa_inggris") {
+                true
+            } else {
+                combined.contains("english") || combined.contains("inggris")
+            }
+        }
+        Some("ipa") | Some("ipas") | Some("fisika") | Some("kimia") | Some("biologi") => {
+            let conflicting_phrases = [
+                "matematika", "bahasa indonesia", "teks fiksi", "unsur intrinsik",
+                "bahasa inggris", "pendidikan pancasila", "pendidikan agama",
+            ];
+            let conflicting_toks = ["ppkn", "pkn", "pai", "pjok", "mtk"];
+            !conflicting_phrases.iter().any(|c| combined.contains(c))
+                && !conflicting_toks.iter().any(|t| has_tok(t))
+        }
+        Some("ppkn") | Some("agama") | Some("ips") | Some("sejarah") | Some("geografi")
+        | Some("ekonomi") | Some("sosiologi") | Some("bahasa_daerah") | Some("pjok")
+        | Some("seni_prakarya") | Some("informatika") => {
+            let conflicting_phrases = ["teks fiksi", "unsur intrinsik", "kalkulus", "trigonometri"];
+            !conflicting_phrases.iter().any(|c| combined.contains(c))
+        }
+        _ => true,
     }
-
-    if is_eff_indo {
-        let conflicting = [
-            "matematika", "kalkulus", "aljabar", "geometri", "trigonometri", "bilangan",
-            "ipas", "fisika", "kimia", "biologi", "bahasa inggris", "ppkn",
-        ];
-        return !conflicting.iter().any(|c| combined.contains(c));
-    }
-
-    if is_eff_ipa {
-        let conflicting = ["matematika", "bahasa indonesia", "teks fiksi", "bahasa inggris", "ppkn"];
-        return !conflicting.iter().any(|c| combined.contains(c));
-    }
-
-    if is_eff_english {
-        return combined.contains("english") || combined.contains("inggris");
-    }
-
-    true
 }
 
 fn math_or_topic_conflicts(item_title: &str, question: &str) -> bool {
@@ -2119,6 +2488,84 @@ mod tests {
         assert!(!math_or_topic_conflicts(
             "Penjumlahan dan Pengurangan Bilangan Cacah sampai 10.000",
             "Buat draf Modul Ajar Matematika tentang penjumlahan dan pengurangan bilangan cacah"
+        ));
+    }
+
+    #[test]
+    fn enforces_strict_subject_and_grade_isolation_for_question_grounding() {
+        // IPA vs IPAS vs IPS must never bleed across subjects
+        assert!(!source_subject_matches_effective(
+            "Ilmu Pengetahuan Alam dan Sosial (IPAS)",
+            "Energi dan Perubahannya",
+            "IPA"
+        ));
+        assert!(!source_subject_matches_effective(
+            "IPA",
+            "Hukum Newton dan Gerak",
+            "Ilmu Pengetahuan Alam dan Sosial (IPAS)"
+        ));
+        assert!(source_subject_matches_effective(
+            "Matematika (Umum)",
+            "Penjumlahan Bilangan Cacah",
+            "Matematika"
+        ));
+        assert!(!source_subject_matches_effective(
+            "Bahasa Indonesia",
+            "Unsur Intrinsik Teks Fiksi",
+            "Matematika (Umum)"
+        ));
+        assert!(!source_subject_matches_effective(
+            "Bahasa Inggris",
+            "Simple Present Tense",
+            "Bahasa Indonesia"
+        ));
+        assert!(source_subject_matches_effective(
+            "Bahasa Inggris",
+            "Descriptive Text & Simple Present Tense",
+            "Bahasa Inggris"
+        ));
+
+        // Grade band isolation across Paket A (SD), Paket B (SMP), Paket C (SMA)
+        assert!(!book_grade_band_compatible(
+            "Matematika untuk SMA/SMK Kelas XII",
+            "Paket A Kelas 4",
+            "Penjumlahan Bilangan"
+        ));
+        assert!(!book_grade_band_compatible(
+            "Bahasa Indonesia Paket A Kelas 4",
+            "Paket C (Setara SMA)",
+            "Teks Editorial"
+        ));
+        assert!(!book_grade_band_compatible(
+            "IPS SD Kelas 5",
+            "Paket B (Setara SMP)",
+            "Interaksi Sosial"
+        ));
+        assert!(book_grade_band_compatible(
+            "Sejarah Indonesia untuk SMA Kelas XII Paket C 12B",
+            "Paket C (Setara SMA)",
+            "Proklamasi Kemerdekaan"
+        ));
+
+        // Stopwords must not hijack fallback keyword search
+        let kws = extract_assessment_topic_keywords(
+            "Evaluasi Pembelajaran Kurikulum Merdeka Semester Akhir Fotosintesis",
+            "IPA"
+        );
+        assert_eq!(kws.first().map(String::as_str), Some("fotosintesis"));
+
+        // Mismatched subject_id must always be rejected
+        let id_a = Uuid::new_v4();
+        let id_b = Uuid::new_v4();
+        assert!(!material_row_matches_subject_and_grade(
+            Some(id_b),
+            Some(id_a),
+            "Matematika",
+            "Penjumlahan Bilangan",
+            "Paket A 4",
+            "Matematika",
+            "Paket A Kelas 4",
+            "Penjumlahan"
         ));
     }
 }

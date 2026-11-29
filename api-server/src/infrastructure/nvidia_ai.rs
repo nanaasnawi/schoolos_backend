@@ -914,74 +914,154 @@ pub fn build_subject_pedagogical_instructions(subject: &str, grade: &str) -> Str
             r#"### MANDATORY SUBJECT RULE (ENGLISH LANGUAGE / {subject}):
 - EVERY part of the generated output — title, description, instructions, rubric, headings, summaries, reading passages, dialogues, questions, interactive game items, options (A, B, C, D), and explanations — MUST BE WRITTEN 100% IN NATURAL ENGLISH.
 - STRICTLY FORBIDDEN to use Indonesian words anywhere in student-facing content, headings, titles, descriptions, questions, or options.
-- Calibrate vocabulary and grammar complexity appropriately for {grade}.
-- Emphasize authentic communicative English skills (Reading Comprehension, Grammar in Context, Vocabulary Building, and relevant text types such as Narrative, Descriptive, Recount, Report, or Procedure)."#
+- STRICT SUBJECT ISOLATION: 100% of items must strictly test English language competence (Reading Comprehension, Grammar in Context, Vocabulary, Functional Expressions, or text genres such as Narrative, Descriptive, Recount, Report, Procedure) calibrated to {grade}. NEVER drift into Mathematics, Science, History, or Indonesian Civics.
+- STEM-TO-KEY CONSISTENCY: Before marking `is_correct: true`, verify that the marked choice directly answers the EXACT question in the stem and prove it clearly in `explanation`."#
         );
     }
 
     let lower_subject = subject.trim().to_lowercase();
+    let tokens: Vec<&str> = lower_subject
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_tok = |needle: &str| tokens.iter().any(|t| *t == needle);
 
-    let specific_rule = if lower_subject.contains("matematika")
-        || lower_subject.contains("math")
+    let specific_rule = if has_tok("ipas") || lower_subject.contains("alam dan sosial") {
+        format!(
+            r#"### ATURAN WAJIB MAPEL (IPAS — ILMU PENGETAHUAN ALAM DAN SOSIAL TERPADU):
+- Fokus pada keterpaduan sains alam dasar (tumbuhan, hewan, energi, wujud zat, siklus air, gaya, tata surya, ekosistem) DAN kajian sosial lingkungan (peta, bentang alam, keragaman budaya, kegiatan ekonomi dasar, interaksi sosial) sesuai jenjang {grade}.
+- Gunakan konteks pengamatan konkret sehari-hari yang mudah dipahami siswa {grade}; JANGAN memakai rumus Fisika/Kimia tingkat SMA atau soal sastra Bahasa Indonesia."#
+        )
+    } else if lower_subject.contains("matematika")
+        || has_tok("mtk")
+        || has_tok("math")
         || lower_subject.contains("aljabar")
         || lower_subject.contains("geometri")
         || lower_subject.contains("kalkulus")
     {
         format!(
             r#"### ATURAN WAJIB MAPEL (MATEMATIKA / MATHEMATICS):
-- Matematika adalah ilmu eksak terapan, BUKAN esai naratif umum.
-- Materi WAJIB menyertakan: rumus matematika yang jelas, angka konkret, persamaan matematis, dan contoh perhitungan langkah demi langkah (step-by-step).
-- Soal kuis & tugas HARUS berupa soal perhitungan matematis nyata, pemecahan masalah (problem-solving), atau soal cerita kontekstual (word problems) sesuai level {grade}.
-- Opsi jawaban A, B, C, D kuis CBT harus berupa nilai kuantitatif/angka/persamaan yang presisi. Bagian pembahasan (explanation) wajib menyertakan langkah hitung yang runtut."#
+- Matematika adalah ilmu eksak terapan, BUKAN esai naratif umum atau soal sastra/PPKn.
+- Materi & soal WAJIB menyertakan angka konkret, operasi hitung, rumus, persamaan/pertidaksamaan, bangun datar/ruang, statistik, atau soal cerita numerik (word problems) yang terkalibrasi ketat sesuai jenjang {grade}.
+- Untuk jenjang SD / Paket A: JANGAN menyisipkan aljabar variabel tingkat SMP/SMA, trigonometri, logaritma, atau kalkulus.
+- Opsi jawaban A, B, C, D harus berupa nilai kuantitatif/ekspresi matematis yang presisi dan unik (tidak boleh ada 2 opsi bernilai sama). Hitung dulu langkah demi langkah di `explanation` sebelum menentukan kunci jawaban!"#
         )
     } else if lower_subject.contains("cirebon")
         || lower_subject.contains("daerah")
         || lower_subject.contains("jawa")
         || lower_subject.contains("sunda")
+        || lower_subject.contains("muatan lokal")
+        || has_tok("mulok")
     {
         format!(
-            r#"### ATURAN WAJIB MAPEL (BAHASA DAERAH / MUATAN LOKAL):
-- Gunakan kosakata dan ragam bahasa daerah yang tepat ({subject}) serta nilai kearifan lokal (tradisi, seni, tatakrama/unggah-ungguh basa).
-- Lengkapi dengan arti kata/glosarium kosakata daerah agar siswa {grade} dapat memahami dengan optimal."#
+            r#"### ATURAN WAJIB MAPEL (BAHASA DAERAH / MUATAN LOKAL — {subject}):
+- Gunakan kosakata dan ragam bahasa daerah yang tepat ({subject}) serta nilai kearifan lokal (tradisi, seni, aksara/paribasan, tatakrama/unggah-ungguh basa).
+- Lengkapi konteks arti kata agar siswa {grade} dapat memahami dengan optimal; JANGAN berubah menjadi soal PPKn atau Bahasa Indonesia umum."#
         )
-    } else if lower_subject.contains("fisika")
-        || lower_subject.contains("kimia")
-        || lower_subject.contains("biologi")
-        || lower_subject.contains("ipa")
-        || lower_subject.contains("sains")
-        || lower_subject.contains("science")
+    } else if lower_subject.contains("fisika") {
+        format!(
+            r#"### ATURAN WAJIB MAPEL (FISIKA):
+- Fokus murni pada konsep fisika (kinematika, dinamika/Hukum Newton, usaha-energi, fluida, termodinamika, gelombang-optik, listrik-magnet, fisika modern) dengan besaran, satuan SI, dan perhitungan matematis akurat sesuai jenjang {grade}.
+- Verifikasi perhitungan rumus dan satuan di `explanation` sebelum menentukan kunci jawaban."#
+        )
+    } else if lower_subject.contains("kimia") {
+        format!(
+            r#"### ATURAN WAJIB MAPEL (KIMIA):
+- Fokus murni pada konsep kimia (struktur atom, sistem periodik, ikatan kimia, stoikiometri, reaksi kimia, larutan/asam-basa, termokimia, kesetimbangan, kimia organik) dengan notasi rumus kimia yang akurat sesuai jenjang {grade}."#
+        )
+    } else if lower_subject.contains("biologi") {
+        format!(
+            r#"### ATURAN WAJIB MAPEL (BIOLOGI):
+- Fokus murni pada ilmu hayati (sel, jaringan, sistem organ, klasifikasi makhluk hidup, genetika, evolusi, bioteknologi, ekosistem) dengan istilah biologis baku sesuai jenjang {grade}."#
+        )
+    } else if has_tok("ipa")
+        || lower_subject.contains("ilmu pengetahuan alam")
+        || has_tok("sains")
+        || has_tok("science")
     {
         format!(
-            r#"### ATURAN WAJIB MAPEL (IPA / SAINS / FISIKA / BIOLOGI / KIMIA):
-- Gunakan prinsip ilmiah yang akurat: fenomena alam nyata, hukum fisika/reaksi kimia/proses biologis empiris, serta metode ilmiah.
-- Jelaskan konsep sebab-akibat (kausalitas) dan aplikasi nyata dalam kehidupan sehari-hari siswa {grade}.
-- Cantumkan istilah ilmiah yang baku beserta definisi/konteksnya yang mudah dimengerti."#
+            r#"### ATURAN WAJIB MAPEL (IPA / ILMU PENGETAHUAN ALAM):
+- Gunakan prinsip ilmiah yang akurat: fenomena alam nyata, proses biologis, konsep fisika/zat, serta metode ilmiah sesuai jenjang {grade}.
+- Jelaskan konsep sebab-akibat (kausalitas) dan aplikasi nyata dalam kehidupan sehari-hari siswa {grade}; JANGAN campur dengan soal IPS/Sejarah atau sastra."#
         )
     } else if lower_subject.contains("indonesia") {
         format!(
             r#"### ATURAN WAJIB MAPEL (BAHASA INDONESIA — PATUH KETAT EYD V / PUEBI & KBBI):
-- Fokus pada keterampilan literasi berbahasa: pemahaman teks, kaidah kebahasaan (EYD Edisi V / PUEBI & KBBI VI), struktur jenis teks, kalimat efektif, majas, dan kosakata baku sesuai jenjang {grade}.
+- Fokus murni pada keterampilan literasi berbahasa: pemahaman teks bacaan (fiksi/nonfiksi), kaidah kebahasaan (EYD Edisi V / PUEBI & KBBI VI), struktur jenis teks, ide pokok, kalimat efektif, majas, dan kosakata baku sesuai jenjang {grade}.
 - DILARANG KERAS mengarang aturan tata bahasa PUEBI/EYD palsu! Pastikan kaidah kata depan vs awalan ("di sekolah" vs "ditulis"), partikel ("apa pun" vs "walaupun"), peluluhan K-T-S-P ("memengaruhi", "memesona"), tanda baca koma/titik dua/petik, serta huruf kapital/miring sesuai EYD V resmi.
 - Untuk soal PUEBI/ejaan/kata baku, HANYA boleh ada 1 opsi yang benar secara mutlak, dan bagian "explanation" wajib mengutip kaidah EYD V/KBBI yang akurat.
-- Soal kuis & tugas harus menguji kemampuan analisis teks, ide pokok, kalimat efektif, penyuntingan ejaan baku, dan penalaran kritis."#
+- DILARANG mencampur soal perhitungan Matematika atau hafalan IPA/PPKn ke dalam mapel Bahasa Indonesia."#
+        )
+    } else if has_tok("ppkn")
+        || has_tok("pkn")
+        || lower_subject.contains("pancasila")
+        || lower_subject.contains("kewarganegaraan")
+    {
+        format!(
+            r#"### ATURAN WAJIB MAPEL (PENDIDIKAN PANCASILA / PPKN):
+- Fokus murni pada pengamalan sila-sila Pancasila, UUD NRI 1945, Bhinneka Tunggal Ika, NKRI, hak dan kewajiban warga negara, norma sosial/hukum, musyawarah, dan toleransi sesuai jenjang {grade}.
+- KUALITAS SOAL KASUS SIKAP: Jika soal menanyakan aturan/sikap terkait nilai tertentu (misal "menghormati perbedaan"), maka opsi yang ditandai benar WAJIB secara eksplisit mencerminkan nilai tersebut (misal menghargai pendapat/latar belakang teman yang berbeda), BUKAN aturan tata tertib umum yang tidak relevan dengan inti pertanyaan!"#
         )
     } else if lower_subject.contains("agama")
-        || lower_subject.contains("pai")
+        || has_tok("pai")
+        || has_tok("pabp")
         || lower_subject.contains("akhlak")
+        || lower_subject.contains("budi pekerti")
     {
         format!(
             r#"### ATURAN WAJIB MAPEL (PENDIDIKAN AGAMA & BUDI PEKERTI):
-- Tekankan nilai-nilai moral, akhlak mulia, dalil dan keteladanan yang relevan, serta pengamalan ibadah praktis dalam kehidupan sehari-hari siswa {grade}."#
+- Fokus murni pada nilai keimanan, ibadah praktis, sejarah nabi/agama, akhlak mulia, serta penerapan keteladanan dalam kehidupan sehari-hari siswa {grade}. Pastikan akurasi istilah keagamaan dan dalil/kisah yang dikutip."#
         )
-    } else if lower_subject.contains("sejarah")
-        || lower_subject.contains("ips")
-        || lower_subject.contains("geografi")
-        || lower_subject.contains("ekonomi")
-        || lower_subject.contains("sosiologi")
+    } else if lower_subject.contains("sejarah") {
+        format!(
+            r#"### ATURAN WAJIB MAPEL (SEJARAH):
+- Fokus murni pada kronologi peristiwa sejarah, tokoh, lokasi, penyebab-dampak, sumber sejarah, dan dinamika peradaban/perjuangan bangsa sesuai jenjang {grade}. Pastikan akurasi tahun dan fakta historis."#
+        )
+    } else if lower_subject.contains("geografi") {
+        format!(
+            r#"### ATURAN WAJIB MAPEL (GEOGRAFI):
+- Fokus murni pada konsep ruang, peta/penginderaan jauh/SIG, litosfer-atmosfer-hidrosfer-biosfer, dinamika kependudukan, wilayah, dan mitigasi bencana sesuai jenjang {grade}."#
+        )
+    } else if lower_subject.contains("ekonomi") {
+        format!(
+            r#"### ATURAN WAJIB MAPEL (EKONOMI):
+- Fokus murni pada konsep kelangkaan, permintaan-penawaran, pasar, lembaga keuangan, akuntansi dasar, APBN/APBD, perdagangan internasional, dan perhitungan ekonomi konkret (wajib gunakan Rupiah "Rp ") sesuai jenjang {grade}."#
+        )
+    } else if lower_subject.contains("sosiologi") {
+        format!(
+            r#"### ATURAN WAJIB MAPEL (SOSIOLOGI):
+- Fokus murni pada interaksi sosial, nilai dan norma sosial, sosialisasi, kelompok sosial, stratifikasi/mobilitas sosial, konflik-integrasi, dan perubahan sosial sesuai jenjang {grade}."#
+        )
+    } else if has_tok("ips") || lower_subject.contains("ilmu pengetahuan sosial") {
+        format!(
+            r#"### ATURAN WAJIB MAPEL (IPS / ILMU PENGETAHUAN SOSIAL):
+- Fokus murni pada keterkaitan ruang geografis, sejarah masyarakat, interaksi sosial, dan kegiatan ekonomi (produksi, distribusi, konsumsi) yang relevan bagi siswa {grade}."#
+        )
+    } else if has_tok("pjok")
+        || has_tok("penjas")
+        || lower_subject.contains("jasmani")
+        || lower_subject.contains("olahraga")
     {
         format!(
-            r#"### ATURAN WAJIB MAPEL (IPS / SEJARAH / SOSIAL):
-- Sertakan kronologi waktu peristiwa, tokoh penting, lokasi geografis, dan analisis dampak sosial-ekonomi nyata yang relevan bagi siswa {grade}."#
+            r#"### ATURAN WAJIB MAPEL (PJOK / PENDIDIKAN JASMANI, OLAHRAGA, DAN KESEHATAN):
+- Fokus murni pada gerak dasar (lokomotor, nonlokomotor, manipulatif), teknik & peraturan cabang olahraga, kebugaran jasmani, pola hidup sehat, dan keselamatan/P3K sesuai jenjang {grade}."#
+        )
+    } else if lower_subject.contains("seni")
+        || has_tok("sbdp")
+        || has_tok("sbk")
+        || lower_subject.contains("prakarya")
+    {
+        format!(
+            r#"### ATURAN WAJIB MAPEL (SENI BUDAYA / SBDP / PRAKARYA):
+- Fokus murni pada unsur seni rupa, musik, tari, teater, apresiasi karya seni Nusantara, serta teknik berkarya/kerajinan tangan sesuai jenjang {grade}."#
+        )
+    } else if lower_subject.contains("informatika")
+        || has_tok("tik")
+        || lower_subject.contains("komputer")
+    {
+        format!(
+            r#"### ATURAN WAJIB MAPEL (INFORMATIKA / TIK):
+- Fokus murni pada berpikir komputasional (dekomposisi, pola, abstraksi, algoritma), sistem komputer, jaringan internet, pengolahan data, serta literasi & etika keamanan digital sesuai jenjang {grade}."#
         )
     } else {
         format!(
@@ -991,7 +1071,7 @@ pub fn build_subject_pedagogical_instructions(subject: &str, grade: &str) -> Str
     };
 
     format!(
-        "{specific_rule}\n\n### ATURAN WAJIB MATA UANG INDONESIA (RUPIAH):\n- DALAM SEMUA SOAL (MATEMATIKA, EKONOMI, IPS, MAUPUN SOAL CERITA LAINNYA), JIKA TERDAPAT NOMINAL UANG, BIAYA, HARGA, ATAU ANGGARAN, WAJIB MENGGUNAKAN RUPIAH INDONESIA (\"Rp \" atau \"Rupiah\").\n- DILARANG KERAS MENGGUNAKAN SIMBOL ATAU MATA UANG DOLLAR ($) UNTUK NOMINAL UANG!\n- Gunakan nominal Rupiah yang realistis dan wajar di Indonesia (misal: \"Rp 10.000\", \"Rp 50.000\", \"Rp 100.000\", \"Rp 150.000\", \"Rp 1.000.000\").\n- Simbol tanda dollar ($) HANYA diizinkan untuk formula matematika LaTeX (misal: $x^2 + y = 10$). Untuk nominal uang, WAJIB tuliskan \"Rp \" bukan \"$\"."
+        "{specific_rule}\n\n### ISOLASI MATA PELAJARAN KETAT & KONSISTENSI KUNCI JAWABAN:\n- 100% butir soal, stimulus, opsi jawaban, dan pembahasan WAJIB berada murni di dalam disiplin ilmu {subject} pada jenjang {grade}. DILARANG KERAS mencampur materi atau pertanyaan dari mata pelajaran lain.\n- KONSISTENSI STEM ↔ KUNCI JAWABAN: Pastikan opsi yang ditandai `is_correct: true` benar-benar menjawab PERTANYAAN SPESIFIK pada kalimat soal (bukan pernyataan umum yang tidak nyambung dengan pertanyaan!), buktikan alasannya di `explanation`, dan pastikan tidak ada dua opsi yang sama-sama benar.\n- DILARANG menuliskan kode jenjang/program (seperti \"Paket A kelas IV\", \"Paket B\", \"Setara SD\") di dalam badan kalimat soal.\n\n### ATURAN WAJIB MATA UANG INDONESIA (RUPIAH):\n- DALAM SEMUA SOAL (MATEMATIKA, EKONOMI, IPS, MAUPUN SOAL CERITA LAINNYA), JIKA TERDAPAT NOMINAL UANG, BIAYA, HARGA, ATAU ANGGARAN, WAJIB MENGGUNAKAN RUPIAH INDONESIA (\"Rp \" atau \"Rupiah\").\n- DILARANG KERAS MENGGUNAKAN SIMBOL ATAU MATA UANG DOLLAR ($) UNTUK NOMINAL UANG!\n- Gunakan nominal Rupiah yang realistis dan wajar di Indonesia (misal: \"Rp 10.000\", \"Rp 50.000\", \"Rp 100.000\", \"Rp 150.000\", \"Rp 1.000.000\").\n- Simbol tanda dollar ($) HANYA diizinkan untuk formula matematika LaTeX (misal: $x^2 + y = 10$). Untuk nominal uang, WAJIB tuliskan \"Rp \" bukan \"$\"."
     )
 }
 
@@ -2195,6 +2275,123 @@ fn contains_leaked_visual_meta(raw: &str) -> bool {
         || lower.contains("[diagram:")
 }
 
+fn is_suspicious_section_header_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    lower.starts_with("a. pilihan ganda")
+        || lower.starts_with("b. uraian")
+        || lower.starts_with("b. esai")
+        || lower.starts_with("bagian a")
+        || lower.starts_with("bagian b")
+        || lower == "pilihan ganda"
+        || lower == "soal pilihan ganda"
+        || (lower.contains("pilihan ganda") && lower.contains("nomor "))
+}
+
+fn extract_and_normalize_assignment_choices(q_val: &serde_json::Value) -> Vec<CbtQuestionChoiceDto> {
+    let correct_key = q_val
+        .get("correct_key")
+        .or_else(|| q_val.get("answer_key"))
+        .and_then(|k| k.as_str())
+        .map(|s| s.trim().to_uppercase())
+        .unwrap_or_default();
+
+    let mut raw_choices: Vec<CbtQuestionChoiceDto> = Vec::new();
+    let raw_choices_val = q_val
+        .get("choices")
+        .or_else(|| q_val.get("options"))
+        .or_else(|| q_val.get("pilihan"))
+        .or_else(|| q_val.get("opsi"));
+
+    if let Some(val) = raw_choices_val {
+        if let Some(c_arr) = val.as_array() {
+            for (c_idx, c_item) in c_arr.iter().enumerate() {
+                let letter = ((b'A' + (c_idx as u8).min(25)) as char).to_string();
+                let c_text_raw = if let Some(obj) = c_item.as_object() {
+                    obj.get("choice_text")
+                        .or_else(|| obj.get("text"))
+                        .or_else(|| obj.get("statement"))
+                        .map(json_value_to_string)
+                        .unwrap_or_else(|| json_value_to_string(c_item))
+                } else {
+                    json_value_to_string(c_item)
+                };
+                let c_text = clean_choice_text(&c_text_raw);
+                if c_text.trim().is_empty() {
+                    continue;
+                }
+                let explicit_flag = c_item
+                    .as_object()
+                    .and_then(|obj| obj.get("is_correct").or_else(|| obj.get("isCorrect")))
+                    .and_then(|b| b.as_bool());
+                let is_correct = match explicit_flag {
+                    Some(flag) => flag,
+                    None if !correct_key.is_empty() => letter == correct_key,
+                    None => false,
+                };
+                raw_choices.push(CbtQuestionChoiceDto {
+                    choice_text: c_text,
+                    is_correct,
+                });
+            }
+        } else if let Some(map) = val.as_object() {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by_key(|(k, _)| k.trim().to_uppercase());
+            for (k, v) in entries {
+                let raw_v = json_value_to_string(v);
+                let c_text = clean_choice_text(&raw_v);
+                if c_text.trim().is_empty() {
+                    continue;
+                }
+                let is_correct = !correct_key.is_empty()
+                    && k.trim().eq_ignore_ascii_case(correct_key.trim());
+                raw_choices.push(CbtQuestionChoiceDto {
+                    choice_text: c_text,
+                    is_correct,
+                });
+            }
+        }
+    }
+
+    // Deduplicate choices case-insensitively
+    let mut deduped: Vec<CbtQuestionChoiceDto> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for c in raw_choices {
+        let key = c.choice_text.trim().to_lowercase();
+        if !key.is_empty() && seen.insert(key) {
+            deduped.push(c);
+        }
+    }
+
+    if !deduped.is_empty() {
+        let key_idx = correct_key
+            .chars()
+            .next()
+            .and_then(|ch| {
+                if ('A'..='E').contains(&ch) {
+                    Some((ch as u8 - b'A') as usize)
+                } else {
+                    None
+                }
+            });
+        let true_count = deduped.iter().filter(|c| c.is_correct).count();
+        let winner_idx = if true_count == 1 {
+            deduped.iter().position(|c| c.is_correct).unwrap_or(0)
+        } else if let Some(ki) = key_idx.filter(|&i| i < deduped.len()) {
+            ki
+        } else {
+            deduped.iter().position(|c| c.is_correct).unwrap_or(0)
+        };
+        for (i, c) in deduped.iter_mut().enumerate() {
+            c.is_correct = i == winner_idx;
+        }
+    }
+
+    deduped
+}
+
 fn strip_orphaned_visual_lead(raw: &str) -> String {
     let base = strip_leaked_meta_notes(raw);
     let trimmed = base.trim();
@@ -2815,45 +3012,7 @@ PENTING & WAJIB:
             continue;
         }
 
-        let mut choices: Vec<CbtQuestionChoiceDto> = Vec::new();
-        if let Some(choices_val) = q_val.get("choices") {
-            if let Some(c_arr) = choices_val.as_array() {
-                for (c_idx, c_item) in c_arr.iter().enumerate() {
-                    let c_text_raw = c_item
-                        .get("choice_text")
-                        .or_else(|| c_item.get("text"))
-                        .map(json_value_to_string)
-                        .unwrap_or_else(|| json_value_to_string(c_item));
-                    let c_text = clean_choice_text(&c_text_raw);
-                    let is_correct = c_item
-                        .get("is_correct")
-                        .and_then(|b| b.as_bool())
-                        .unwrap_or(c_idx == 0);
-                    choices.push(CbtQuestionChoiceDto {
-                        choice_text: c_text,
-                        is_correct,
-                    });
-                }
-            }
-        } else if let Some(options_val) = q_val.get("options") {
-            if let Some(map) = options_val.as_object() {
-                let correct_key = q_val
-                    .get("correct_key")
-                    .and_then(|k| k.as_str())
-                    .unwrap_or("A");
-                let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
-                entries.sort_by_key(|(k, _)| k.trim().to_uppercase());
-                for (k, v) in entries {
-                    let raw_v = json_value_to_string(v);
-                    let c_text = clean_choice_text(&raw_v);
-                    let is_correct = k.trim().eq_ignore_ascii_case(correct_key.trim());
-                    choices.push(CbtQuestionChoiceDto {
-                        choice_text: c_text,
-                        is_correct,
-                    });
-                }
-            }
-        }
+        let mut choices: Vec<CbtQuestionChoiceDto> = extract_and_normalize_assignment_choices(&q_val);
 
         let explicit_type = q_val.get("question_type").and_then(|v| v.as_str());
         let mut raw_interaction = q_val.get("interaction_config").cloned();
@@ -2878,6 +3037,13 @@ PENTING & WAJIB:
                 "MULTIPLE_CHOICE".to_string()
             }
         });
+
+        if question_type == "MULTIPLE_CHOICE" && choices.len() < 2 {
+            continue;
+        }
+        if question_type == "ESSAY" {
+            choices.clear();
+        }
 
         if question_type == "FILL_BLANK" {
             if let Some(cfg) = raw_interaction.as_ref() {
@@ -4424,7 +4590,38 @@ Output HANYA JSON tanpa teks pembuka atau penutup."#
         let attempt_prompt = if attempt == 0 {
             prompt.clone()
         } else {
-            let need_hint = if !wants_variatif && is_mixed {
+            let need_hint = if wants_variatif {
+                if let Some(tc) = type_counts {
+                    let deficits: Vec<String> = variatif_list
+                        .iter()
+                        .filter_map(|t| {
+                            let want = tc.get(t).copied().unwrap_or(0);
+                            let have = questions
+                                .iter()
+                                .filter(|q| {
+                                    q.question_type
+                                        .as_deref()
+                                        .unwrap_or("")
+                                        .eq_ignore_ascii_case(t)
+                                })
+                                .count();
+                            let miss = want.saturating_sub(have);
+                            if miss > 0 {
+                                Some(format!("{miss} {t}"))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if deficits.is_empty() {
+                        format!("{need_now} butir soal BARU")
+                    } else {
+                        deficits.join(", ")
+                    }
+                } else {
+                    format!("{need_now} butir soal BARU")
+                }
+            } else if is_mixed {
                 let cur_mcq = questions
                     .iter()
                     .filter(|q| q.question_type.as_deref() != Some("ESSAY"))
@@ -5048,13 +5245,22 @@ Output HANYA JSON tanpa teks pembuka atau penutup."#
         .await;
     }
 
-    let title_str = parsed_title.unwrap_or_else(|| {
-        if is_english {
-            format!("CBT Question Set: {topic}")
-        } else {
-            format!("Paket Soal CBT: {topic}")
+    // Strip orphaned visual lead-ins ("Perhatikan gambar berikut...") on questions without an image
+    for q in &mut questions {
+        if q.image_url.is_none() {
+            q.question_text = strip_orphaned_visual_lead(&q.question_text);
         }
-    });
+    }
+
+    let title_str = parsed_title
+        .filter(|t| !is_suspicious_section_header_title(t))
+        .unwrap_or_else(|| {
+            if is_english {
+                format!("CBT Question Set: {topic}")
+            } else {
+                format!("Paket Soal CBT: {topic}")
+            }
+        });
     let desc_str = parsed_desc.unwrap_or_else(|| {
         if is_english {
             format!("CBT assessment with {} questions on {topic} ({subject_name}).", questions.len())
@@ -5512,5 +5718,62 @@ mod tests {
             recover_json_string_field(truncated, "title").as_deref(),
             Some("Ujian Bab 1")
         );
+    }
+
+    #[test]
+    fn enforces_per_subject_isolation_rules_and_strict_mcq_normalization() {
+        let ipas_rules = build_subject_pedagogical_instructions(
+            "Ilmu Pengetahuan Alam dan Sosial (IPAS)",
+            "Paket A Kelas 4",
+        );
+        assert!(ipas_rules.contains("IPAS"));
+        assert!(ipas_rules.contains("ISOLASI MATA PELAJARAN KETAT"));
+        assert!(!ipas_rules.contains("ATURAN WAJIB MAPEL (INFORMATIKA"));
+
+        let math_rules = build_subject_pedagogical_instructions("Matematika (Umum)", "Paket A Kelas 4");
+        assert!(math_rules.contains("MATEMATIKA"));
+        assert!(!math_rules.contains("INFORMATIKA"));
+
+        let ppkn_rules = build_subject_pedagogical_instructions("Pendidikan Pancasila", "Paket A Kelas 4");
+        assert!(ppkn_rules.contains("PENDIDIKAN PANCASILA / PPKN"));
+        assert!(ppkn_rules.contains("KUALITAS SOAL KASUS SIKAP"));
+
+        let eng_rules = build_subject_pedagogical_instructions("Bahasa Inggris", "Paket B (Setara SMP)");
+        assert!(eng_rules.contains("100% IN NATURAL ENGLISH"));
+        assert!(eng_rules.contains("STRICT SUBJECT ISOLATION"));
+
+        // CamelCase isCorrect must NOT silently fall back to index 0 (choice A)
+        let camel_q = serde_json::json!({
+            "choices": [
+                { "text": "A. 10", "isCorrect": false },
+                { "text": "B. 25", "isCorrect": false },
+                { "text": "C. 42", "isCorrect": true },
+                { "text": "D. 50", "isCorrect": false }
+            ]
+        });
+        let norm_camel = extract_and_normalize_assignment_choices(&camel_q);
+        assert_eq!(norm_camel.len(), 4);
+        assert_eq!(norm_camel[2].choice_text, "42");
+        assert!(norm_camel[2].is_correct);
+        assert_eq!(norm_camel.iter().filter(|c| c.is_correct).count(), 1);
+
+        // correct_key fallback + deduplication + clamping multiple is_correct to 1
+        let keyed_q = serde_json::json!({
+            "correct_key": "B",
+            "choices": [
+                { "choice_text": "A. Alpha" },
+                { "choice_text": "B. Beta" },
+                { "choice_text": "C. beta" },
+                { "choice_text": "D. Gamma" }
+            ]
+        });
+        let norm_keyed = extract_and_normalize_assignment_choices(&keyed_q);
+        assert_eq!(norm_keyed.len(), 3);
+        assert_eq!(norm_keyed[1].choice_text, "Beta");
+        assert!(norm_keyed[1].is_correct);
+        assert_eq!(norm_keyed.iter().filter(|c| c.is_correct).count(), 1);
+
+        assert!(is_suspicious_section_header_title("A. Pilihan Ganda (Nomor 1–30)"));
+        assert!(!is_suspicious_section_header_title("SAS / PAS (6 Bulan) • Bahasa Indonesia"));
     }
 }
