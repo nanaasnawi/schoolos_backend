@@ -1114,18 +1114,48 @@ async fn update(
     });
 
     let validated_teacher_id = if let Some(tid) = payload.teacher_id {
-        sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM teachers WHERE id = $1 AND tenant_id = $2 LIMIT 1",
+        let found = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM teachers WHERE (id = $1 OR user_id = $1) AND tenant_id = $2 LIMIT 1",
         )
         .bind(tid)
         .bind(req_ctx.tenant_id)
         .fetch_optional(&ctx.pool)
         .await
-        .ok()
-        .flatten()
+        .map_err(|e| {
+            ApiError::new(
+                school_core::common::error::ApplicationError::Infrastructure(
+                    school_core::common::error::InfrastructureError::Database(e),
+                ),
+                &req_ctx.request_id,
+            )
+        })?;
+        if found.is_none() {
+            return Err(ApiError::new(
+                school_core::common::error::ApplicationError::Domain(
+                    school_core::common::error::DomainError::Validation(
+                        "Guru pengampu yang dipilih tidak ditemukan pada sekolah ini".to_string(),
+                    ),
+                ),
+                &req_ctx.request_id,
+            ));
+        }
+        found
     } else {
         None
     };
+
+    if let (Some(start), Some(end)) = (payload.start_at, payload.end_at) {
+        if end <= start {
+            return Err(ApiError::new(
+                school_core::common::error::ApplicationError::Domain(
+                    school_core::common::error::DomainError::Validation(
+                        "Waktu selesai ujian harus lebih akhir dari waktu mulai".to_string(),
+                    ),
+                ),
+                &req_ctx.request_id,
+            ));
+        }
+    }
 
     let validated_subject_id = if let Some(sid) = payload.subject_id {
         sqlx::query_scalar::<_, Uuid>(
@@ -3617,7 +3647,7 @@ async fn list_staff_quizzes(
             q.release_at,
             c.name as class_name,
             sub.name as subject_name,
-            t.full_name as teacher_name,
+            COALESCE(NULLIF(TRIM(t.full_name), ''), uc.full_name) as teacher_name,
             GREATEST(
                 COALESCE(
                     CASE
@@ -3634,6 +3664,7 @@ async fn list_staff_quizzes(
         LEFT JOIN classes c ON c.id = q.class_id
         LEFT JOIN subjects sub ON sub.id = q.subject_id
         LEFT JOIN teachers t ON t.id = q.teacher_id
+        LEFT JOIN users uc ON uc.id = q.created_by
         LEFT JOIN class_roster_counts crc ON crc.class_id = q.class_id
         LEFT JOIN attempt_stats ats ON ats.quiz_id = q.id
         WHERE q.tenant_id = $1
