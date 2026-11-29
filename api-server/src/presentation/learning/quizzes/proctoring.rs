@@ -26,9 +26,10 @@ use crate::{
 };
 use school_core::learning::domain::proctoring::{
     classify_proctor_participant_status, compute_extended_end_at,
-    detect_proctor_schedule_conflicts, evaluate_quiz_schedule, generate_ambiguity_free_exam_token,
-    is_violation_event_type, ExamPhase, ProctorParticipantStatus, QuizScheduleInput,
-    ScheduleConflictInput,
+    detect_proctor_schedule_conflicts, evaluate_cbt_leave_violation, evaluate_quiz_schedule,
+    generate_ambiguity_free_exam_token, is_violation_event_type, ExamPhase,
+    ProctorParticipantStatus, QuizScheduleInput, ScheduleConflictInput,
+    MAX_CBT_LEAVE_VIOLATIONS,
 };
 use school_core::permission::domain::permission_registry::Permission;
 
@@ -791,13 +792,25 @@ pub async fn extend_time(
     .await?;
 
     let current_end: Option<DateTime<Utc>> = meta.try_get("end_at").ok().flatten();
-    let next_end = compute_extended_end_at(current_end, payload.extra_minutes, Utc::now())
+    let now = Utc::now();
+    let next_end = compute_extended_end_at(current_end, payload.extra_minutes, now)
         .map_err(|m| validation_err(m, &req_ctx.request_id))?;
+    let added_duration_minutes: i32 = match current_end {
+        Some(ce) if ce < now => {
+            let secs = (next_end - ce).num_seconds().max(0);
+            ((secs + 59) / 60).max(i64::from(payload.extra_minutes)) as i32
+        }
+        _ => payload.extra_minutes,
+    };
 
     sqlx::query(
         r#"
         UPDATE quizzes
         SET end_at = $1,
+            duration_minutes = CASE
+                WHEN COALESCE(duration_minutes, 0) > 0 THEN duration_minutes + $4
+                ELSE duration_minutes
+            END,
             token_expires_at = CASE WHEN token_expires_at IS NOT NULL THEN $1 ELSE NULL END,
             status = CASE
                 WHEN $1 > NOW() AND LOWER(COALESCE(status, '')) = 'closed' THEN 'published'
@@ -811,6 +824,7 @@ pub async fn extend_time(
     .bind(next_end)
     .bind(id)
     .bind(req_ctx.tenant_id)
+    .bind(added_duration_minutes)
     .execute(&ctx.pool)
     .await
     .map_err(|e| db_err(e, &req_ctx.request_id))?;
@@ -1025,7 +1039,7 @@ pub async fn reopen_attempt(
     .await?;
 
     let att_row = sqlx::query(
-        "SELECT student_id FROM quiz_attempts WHERE id = $1 AND quiz_id = $2 AND tenant_id = $3",
+        "SELECT student_id, COALESCE(leave_violations_count, 0) AS leave_violations_count FROM quiz_attempts WHERE id = $1 AND quiz_id = $2 AND tenant_id = $3",
     )
     .bind(attempt_id)
     .bind(quiz_id)
@@ -1041,12 +1055,14 @@ pub async fn reopen_attempt(
     })?;
 
     let student_id: Uuid = att_row.get("student_id");
+    let prev_violations: i32 = att_row.try_get("leave_violations_count").unwrap_or(0);
 
     sqlx::query(
         r#"
         UPDATE quiz_attempts
         SET status = 'in_progress',
             completed_at = NULL,
+            leave_violations_count = 0,
             updated_at = NOW()
         WHERE id = $1 AND quiz_id = $2 AND tenant_id = $3
         "#,
@@ -1058,23 +1074,30 @@ pub async fn reopen_attempt(
     .await
     .map_err(|e| db_err(e, &req_ctx.request_id))?;
 
+    let reopen_detail = format!(
+        "Proktor membuka kembali sesi ujian siswa dan mereset penghitung pelanggaran aktif (sebelumnya {}x)",
+        prev_violations
+    );
     let _ = sqlx::query(
         r#"
         INSERT INTO quiz_proctor_events (id, tenant_id, quiz_id, attempt_id, student_id, event_type, detail, device_platform)
-        VALUES (gen_random_uuid(), $1, $2, $3, $4, 'PROCTOR_REOPEN_ATTEMPT', 'Proktor membuka kembali sesi ujian siswa untuk dilanjutkan', 'PROCTOR_WEB')
+        VALUES (gen_random_uuid(), $1, $2, $3, $4, 'PROCTOR_REOPEN_ATTEMPT', $5, 'PROCTOR_WEB')
         "#,
     )
     .bind(req_ctx.tenant_id)
     .bind(quiz_id)
     .bind(attempt_id)
     .bind(student_id)
+    .bind(&reopen_detail)
     .execute(&ctx.pool)
     .await;
 
     Ok(Json(ApiResponse::success(
         serde_json::json!({
             "attempt_id": attempt_id,
-            "status": "in_progress"
+            "status": "in_progress",
+            "leave_violations_count": 0,
+            "previous_violations_count": prev_violations,
         }),
         req_ctx.request_id,
     )))
@@ -1095,8 +1118,11 @@ pub async fn record_proctor_event(
     let att_row = sqlx::query(
         r#"
         SELECT qa.student_id, qa.status, COALESCE(qa.leave_violations_count, 0) AS leave_violations_count,
-               s.user_id AS student_user_id
+               s.user_id AS student_user_id,
+               COALESCE(q.exam_mode, 'HOMEWORK_QUIZ') AS exam_mode,
+               q.exam_token
         FROM quiz_attempts qa
+        JOIN quizzes q ON q.id = qa.quiz_id
         LEFT JOIN students s ON s.id = qa.student_id
         WHERE qa.id = $1 AND qa.quiz_id = $2 AND qa.tenant_id = $3
         "#,
@@ -1113,6 +1139,12 @@ pub async fn record_proctor_event(
     let att_status: String = att_row.get("status");
     let existing_violations: i32 = att_row.try_get("leave_violations_count").unwrap_or(0);
     let student_user_id: Option<Uuid> = att_row.try_get("student_user_id").ok().flatten();
+    let exam_mode: String = att_row
+        .try_get("exam_mode")
+        .unwrap_or_else(|_| "HOMEWORK_QUIZ".to_string());
+    let exam_token: Option<String> = att_row.try_get("exam_token").ok().flatten();
+    let is_cbt_proctored = exam_mode.eq_ignore_ascii_case("PROCTORED_CBT")
+        || exam_token.as_deref().is_some_and(|t| !t.trim().is_empty());
 
     if !actor_is_teacher_or_admin(&req_ctx) {
         let actor_id = req_ctx.actor.as_ref().map(|a| a.id).unwrap_or_default();
@@ -1144,7 +1176,10 @@ pub async fn record_proctor_event(
         return Ok(Json(ApiResponse::success(
             serde_json::json!({
                 "recorded": false,
+                "attempt_status": att_status_lower,
                 "leave_violations_count": existing_violations,
+                "max_violations": MAX_CBT_LEAVE_VIOLATIONS,
+                "violation_limit_reached": is_cbt_proctored && existing_violations >= MAX_CBT_LEAVE_VIOLATIONS,
                 "reason": "attempt_not_active"
             }),
             req_ctx.request_id,
@@ -1220,12 +1255,19 @@ pub async fn record_proctor_event(
         existing_violations
     };
 
+    let decision = evaluate_cbt_leave_violation(updated_violations, false);
+
     Ok(Json(ApiResponse::success(
         serde_json::json!({
             "recorded": true,
             "event_type": event_type,
             "is_violation": is_violation,
             "leave_violations_count": updated_violations,
+            "max_violations": decision.max_violations,
+            "violation_stage": decision.stage,
+            "violation_limit_reached": is_cbt_proctored && decision.limit_reached,
+            "attempt_status": att_status_lower,
+            "exam_mode": exam_mode,
         }),
         req_ctx.request_id,
     )))

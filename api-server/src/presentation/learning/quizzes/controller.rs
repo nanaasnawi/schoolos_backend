@@ -1704,7 +1704,7 @@ async fn start_attempt(
     crate::presentation::learning::grade_sync::ensure_grade_sync_schema(&ctx.pool).await;
 
     let meta = sqlx::query(
-        "SELECT tenant_id, class_id, teacher_id, created_by, exam_token, token_expires_at, release_at, status, start_at, end_at, is_active FROM quizzes WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL",
+        "SELECT tenant_id, class_id, teacher_id, created_by, exam_token, token_expires_at, release_at, status, start_at, end_at, is_active, COALESCE(exam_mode, 'HOMEWORK_QUIZ') as exam_mode FROM quizzes WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL",
     )
     .bind(id)
     .bind(req_ctx.tenant_id)
@@ -1740,6 +1740,9 @@ async fn start_attempt(
     let meta_end_at: Option<chrono::DateTime<chrono::Utc>> = meta.try_get("end_at").ok().flatten();
     let meta_status: String = meta.try_get("status").unwrap_or_else(|_| "draft".to_string());
     let meta_is_active: bool = meta.try_get("is_active").unwrap_or(true);
+    let meta_exam_mode: String = meta
+        .try_get("exam_mode")
+        .unwrap_or_else(|_| "HOMEWORK_QUIZ".to_string());
 
     // Verify student belongs to the class of this quiz
     crate::authorization_helpers::AuthorizationScope::verify_learning_resource_access(
@@ -1916,6 +1919,44 @@ async fn start_attempt(
     .execute(&ctx.pool)
     .await;
 
+    let is_cbt_proctored = meta_exam_mode.eq_ignore_ascii_case("PROCTORED_CBT")
+        || meta_exam_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+
+    if is_cbt_proctored {
+        let locked_violations: Option<i32> = sqlx::query_scalar(
+            r#"
+            SELECT COALESCE(leave_violations_count, 0)
+            FROM quiz_attempts
+            WHERE quiz_id = $1 AND student_id = $2 AND tenant_id = $3
+              AND LOWER(status) = 'in_progress'
+            ORDER BY started_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(id)
+        .bind(effective_student_id)
+        .bind(req_ctx.tenant_id)
+        .fetch_optional(&ctx.pool)
+        .await
+        .unwrap_or(None);
+
+        if locked_violations.is_some_and(|v| {
+            v >= school_core::learning::domain::proctoring::MAX_CBT_LEAVE_VIOLATIONS
+        }) {
+            return Err(ApiError::new(
+                school_core::common::error::ApplicationError::Domain(
+                    school_core::common::error::DomainError::Validation(
+                        "Sesi ujian CBT Anda terkunci karena mencapai batas maksimal pelanggaran meninggalkan layar (3/3). Hubungi pengawas/proktor untuk membuka kembali atau menyelesaikan ujian."
+                            .to_string(),
+                    ),
+                ),
+                &req_ctx.request_id,
+            ));
+        }
+    }
+
     let command = StartAttemptCommand {
         tenant_id: req_ctx.tenant_id,
         quiz_id: id,
@@ -1927,10 +1968,38 @@ async fn start_attempt(
         .await
         .map_err(|e| ApiError::new(e, &req_ctx.request_id))?;
 
-    Ok(Json(ApiResponse::success(
-        AttemptResponse::from(attempt),
-        req_ctx.request_id,
-    )))
+    let mut resp = AttemptResponse::from(attempt);
+    hydrate_attempt_telemetry(&ctx.pool, req_ctx.tenant_id, &mut resp).await;
+
+    Ok(Json(ApiResponse::success(resp, req_ctx.request_id)))
+}
+
+async fn hydrate_attempt_telemetry(
+    pool: &sqlx::PgPool,
+    tenant_id: Uuid,
+    resp: &mut AttemptResponse,
+) {
+    if let Ok(Some(row)) = sqlx::query(
+        r#"
+        SELECT
+            COALESCE(leave_violations_count, 0) AS leave_violations_count,
+            last_violation_at,
+            last_heartbeat_at,
+            last_device_platform
+        FROM quiz_attempts
+        WHERE id = $1 AND tenant_id = $2
+        "#,
+    )
+    .bind(resp.id)
+    .bind(tenant_id)
+    .fetch_optional(pool)
+    .await
+    {
+        resp.leave_violations_count = row.try_get("leave_violations_count").ok();
+        resp.last_violation_at = row.try_get("last_violation_at").ok().flatten();
+        resp.last_heartbeat_at = row.try_get("last_heartbeat_at").ok().flatten();
+        resp.last_device_platform = row.try_get("last_device_platform").ok().flatten();
+    }
 }
 
 async fn submit_attempt(
@@ -2069,6 +2138,7 @@ async fn submit_attempt(
         .collect();
 
     let mut resp = AttemptResponse::from(attempt);
+    hydrate_attempt_telemetry(&ctx.pool, req_ctx.tenant_id, &mut resp).await;
     resp.answers = answers;
     if !is_teacher_actor && !attempt_is_graded {
         resp.score = None;
@@ -2935,7 +3005,7 @@ async fn get_attempt_by_id(
     let (score, effective_max, percentage, passed) =
         build_attempt_score_summary(&row, is_teacher_actor);
 
-    let resp = AttemptResponse {
+    let mut resp = AttemptResponse {
         id: row.get("id"),
         quiz_id: row.get("quiz_id"),
         student_id: row.get("student_id"),
@@ -2956,6 +3026,7 @@ async fn get_attempt_by_id(
         last_heartbeat_at: None,
         last_device_platform: None,
     };
+    hydrate_attempt_telemetry(&ctx.pool, req_ctx.tenant_id, &mut resp).await;
 
     Ok(Json(ApiResponse::success(resp, req_ctx.request_id)))
 }

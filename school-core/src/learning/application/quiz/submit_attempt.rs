@@ -65,9 +65,12 @@ impl SubmitAttemptUseCase {
                 )
             })?;
 
-        if attempt.status != "in_progress" {
-            if attempt.status == "completed" || attempt.status == "submitted" {
-                // Idempotent submit: return existing submitted/completed attempt without error
+        if !attempt.status.eq_ignore_ascii_case("in_progress") {
+            if matches!(
+                attempt.status.trim().to_ascii_lowercase().as_str(),
+                "completed" | "submitted" | "graded" | "auto_graded"
+            ) {
+                // Idempotent submit: return existing finalized attempt cleanly without error
                 return Ok(attempt);
             }
             return Err(ApplicationError::Domain(

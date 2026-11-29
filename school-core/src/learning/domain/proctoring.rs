@@ -254,6 +254,58 @@ pub fn compute_extended_end_at(
     Ok(anchor + Duration::minutes(i64::from(extra_minutes)))
 }
 
+/// Maximum number of leave/background violations allowed during a proctored CBT exam
+/// before the attempt is automatically submitted and locked pending proctor review.
+pub const MAX_CBT_LEAVE_VIOLATIONS: i32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum CbtViolationStage {
+    Clean,
+    Warning,
+    FinalWarning,
+    AutoSubmitLocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CbtViolationPolicyDecision {
+    pub next_count: i32,
+    pub max_violations: i32,
+    pub stage: CbtViolationStage,
+    pub limit_reached: bool,
+}
+
+/// Evaluates progressive CBT anti-cheating escalation (`1/3` warning, `2/3` final warning,
+/// `3/3` auto-submit & lock).
+pub fn evaluate_cbt_leave_violation(
+    current_count: i32,
+    is_violation: bool,
+) -> CbtViolationPolicyDecision {
+    let base = current_count.max(0);
+    let next_count = if is_violation {
+        base.saturating_add(1)
+    } else {
+        base
+    };
+    let limit_reached = next_count >= MAX_CBT_LEAVE_VIOLATIONS;
+    let stage = if limit_reached {
+        CbtViolationStage::AutoSubmitLocked
+    } else if next_count == MAX_CBT_LEAVE_VIOLATIONS - 1 {
+        CbtViolationStage::FinalWarning
+    } else if next_count > 0 {
+        CbtViolationStage::Warning
+    } else {
+        CbtViolationStage::Clean
+    };
+
+    CbtViolationPolicyDecision {
+        next_count,
+        max_violations: MAX_CBT_LEAVE_VIOLATIONS,
+        stage,
+        limit_reached,
+    }
+}
+
 /// Generates a 6-character ambiguity-free uppercase exam token (excludes 0/O and 1/I/L).
 pub fn generate_ambiguity_free_exam_token(custom: Option<&str>) -> Result<String, &'static str> {
     if let Some(raw) = custom.map(str::trim).filter(|s| !s.is_empty()) {
@@ -431,5 +483,39 @@ mod tests {
         let extended = compute_extended_end_at(Some(past_end), 15, now).unwrap();
         assert_eq!(extended, now + Duration::minutes(15));
         assert!(compute_extended_end_at(None, 0, now).is_err());
+    }
+
+    #[test]
+    fn evaluate_cbt_leave_violation_escalates_clean_to_warning_final_and_lock() {
+        let heartbeat_clean = evaluate_cbt_leave_violation(0, false);
+        assert_eq!(heartbeat_clean.next_count, 0);
+        assert_eq!(heartbeat_clean.stage, CbtViolationStage::Clean);
+        assert!(!heartbeat_clean.limit_reached);
+
+        let first = evaluate_cbt_leave_violation(0, true);
+        assert_eq!(first.next_count, 1);
+        assert_eq!(first.max_violations, 3);
+        assert_eq!(first.stage, CbtViolationStage::Warning);
+        assert!(!first.limit_reached);
+
+        let second = evaluate_cbt_leave_violation(1, true);
+        assert_eq!(second.next_count, 2);
+        assert_eq!(second.stage, CbtViolationStage::FinalWarning);
+        assert!(!second.limit_reached);
+
+        let heartbeat_at_two = evaluate_cbt_leave_violation(2, false);
+        assert_eq!(heartbeat_at_two.next_count, 2);
+        assert_eq!(heartbeat_at_two.stage, CbtViolationStage::FinalWarning);
+        assert!(!heartbeat_at_two.limit_reached);
+
+        let third = evaluate_cbt_leave_violation(2, true);
+        assert_eq!(third.next_count, 3);
+        assert_eq!(third.stage, CbtViolationStage::AutoSubmitLocked);
+        assert!(third.limit_reached);
+
+        let extra = evaluate_cbt_leave_violation(4, true);
+        assert_eq!(extra.next_count, 5);
+        assert_eq!(extra.stage, CbtViolationStage::AutoSubmitLocked);
+        assert!(extra.limit_reached);
     }
 }
