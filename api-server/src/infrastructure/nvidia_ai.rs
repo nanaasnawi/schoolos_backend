@@ -908,6 +908,42 @@ pub fn build_indonesian_puebi_and_logic_guardrail(for_assessment: bool) -> &'sta
     }
 }
 
+/// Guardrail penilaian ringkas & fokus mapel agar soal non-Bahasa Indonesia tidak ter-hijack
+/// menjadi soal kaidah PUEBI/EYD V atau kata sapaan, sementara Bahasa Indonesia tetap mematuhi EYD V resmi.
+pub fn build_assessment_logic_guardrail(subject_name: &str) -> String {
+    let lower = subject_name.trim().to_ascii_lowercase();
+    let is_bahasa_indonesia = lower.contains("indonesia")
+        || lower.contains("literasi")
+        || lower.contains("sastra");
+
+    if is_bahasa_indonesia {
+        r#"### GUARDRAIL KETAT ASESMEN BAHASA INDONESIA (EYD EDISI V / PUEBI & KBBI):
+1. PEMBUKTIAN LOGIKA & KETUNGGALAN KUNCI:
+   - Analisis kaidah/teks langkah demi langkah di "explanation" SEBELUM menetapkan kunci jawaban, dan pastikan kunci 100% konsisten dengan "explanation".
+   - Untuk PG (MULTIPLE_CHOICE): WAJIB 4 opsi unik, TEPAT 1 opsi benar secara mutlak, dan 3 pengecoh salah secara tegas (tanpa opsi kembar/ambigu).
+2. KAIDAH BAKU PUEBI / EYD EDISI V & KBBI (DILARANG MENGARANG ATURAN PALSU!):
+   - Kata depan "di/ke/dari" penunjuk tempat/arah ditulis terpisah ("di sekolah", "ke pasar"); awalan "di-/ke-" ditulis serangkai ("ditulis", "kelima").
+   - Partikel "pun" ditulis terpisah ("apa pun", "siapa pun") KECUALI 12 kata hubung padu ("adapun, andaipun, ataupun, bagaimanapun, biarpun, kalaupun, kendatipun, maupun, meskipun, sekalipun, sungguhpun, walaupun").
+   - Peluluhan K-T-S-P wajib luluh ("memengaruhi", "memesona", "mengonsumsi", "menerjemahkan") kecuali gugus konsonan ("mengkritik", "memproduksi").
+   - Huruf kapital dipakai pada nama diri, geografi, bulan/hari, serta kata sapaan yang didahului tanda koma ("Selamat datang, Saudara", "Terima kasih, Ibu").
+   - Gunakan kosakata baku KBBI ("aktivitas", "analisis", "efektivitas", "praktik", "risiko", "sistem", "teknik", "izin", "nasihat", "sekadar", "mengubah", "memengaruhi")."#.to_string()
+    } else {
+        format!(
+            r#"### GUARDRAIL KETAT LOGIKA, KETUNGGALAN KUNCI & ISOLASI SUBSTANSI MAPEL ({subject_name}):
+1. PEMBUKTIAN LOGIKA & KOHERENSI FAKTA (WAJIB SEBELUM MENENTUKAN KUNCI):
+   - Selesaikan perhitungan matematis atau analisis konsep {subject_name} secara runtut di "explanation" SEBELUM menentukan kunci jawaban, lalu pastikan "correct_key" / "is_correct" / "accepted_answers" 100% KONSISTEN dengan "explanation".
+   - Pastikan opsi yang ditandai benar menjawab PERTANYAAN SPESIFIK pada kalimat soal (bukan pernyataan umum yang tidak nyambung dengan pertanyaan).
+   - Untuk PG (MULTIPLE_CHOICE): WAJIB 4 opsi unik dengan TEPAT 1 jawaban benar dan 3 pengecoh yang masuk akal tetapi pasti salah secara faktual/konseptual.
+   - KOHERENSI SOAL CERITA: Kata kerja & objek pada kalimat tanya wajib sesuai fakta cerita (jangan mengarang kejadian yang tidak ada di narasi).
+2. LARANGAN KERAS HIJACK EJAAN/EYD DI LUAR MAPEL BAHASA INDONESIA:
+   - Gunakan bahasa Indonesia yang jelas, baku, dan alami dalam penulisan soal, TETAPI DILARANG KERAS membuat pertanyaan yang menanyakan kaidah ejaan, PUEBI, EYD V, kata baku, tanda baca, atau kata sapaan ("Selamat datang pak/ibu/saudara") pada mata pelajaran {subject_name}!
+   - 100% butir soal WAJIB menguji materi substansi keilmuan {subject_name} yang nyata.
+   - DILARANG menuliskan label administratif jenjang seperti "Paket A", "Paket A kelas IV", atau "Guru kelas IV Paket A" di dalam kalimat soal.
+   - Jika terdapat nominal uang, WAJIB gunakan Rupiah ("Rp "), DILARANG simbol "$"."#
+        )
+    }
+}
+
 pub fn build_subject_pedagogical_instructions(subject: &str, grade: &str) -> String {
     if is_english_subject(subject) {
         return format!(
@@ -2124,7 +2160,14 @@ pub fn sanitize_grade_metadata_in_question_stem(raw: &str) -> String {
                     | "kelas"
                     | "rombel"
                     | "kelompok"
-            ) {
+                    | "guru"
+                    | "tingkat"
+                    | "jenjang"
+                    | "untuk"
+                    | "bagi"
+                    | "pada"
+            ) || is_grade_numeral_token(&prev_lower)
+            {
                 if !trailing_punct.is_empty() {
                     if let Some(last_out) = out.last_mut() {
                         last_out.push_str(&trailing_punct);
@@ -2133,10 +2176,34 @@ pub fn sanitize_grade_metadata_in_question_stem(raw: &str) -> String {
             } else if prev_lower == "di" {
                 out.push(format!("kelas{trailing_punct}"));
             } else {
-                out.push(format!("para siswa{trailing_punct}"));
+                // Avoid producing broken phrases like "Guru kelas IV para siswa"; strip cleanly
+                if !trailing_punct.is_empty() {
+                    if let Some(last_out) = out.last_mut() {
+                        last_out.push_str(&trailing_punct);
+                    }
+                }
             }
 
             i = end;
+            continue;
+        }
+
+        // Collapse awkward leaked "Guru kelas IV" -> "Guru" when followed by an action/clause
+        if w_clean == "guru"
+            && i + 2 < words.len()
+            && words[i + 1].eq_ignore_ascii_case("kelas")
+            && is_grade_numeral_token(words[i + 2])
+        {
+            let punct: String = words[i + 2]
+                .chars()
+                .rev()
+                .take_while(|c| !c.is_alphanumeric())
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            out.push(format!("{}{punct}", words[i]));
+            i += 3;
             continue;
         }
 
@@ -2146,6 +2213,8 @@ pub fn sanitize_grade_metadata_in_question_stem(raw: &str) -> String {
 
     let mut joined = out.join(" ");
     for (bad, good) in [
+        ("Guru kelas IV para siswa", "Guru"),
+        ("guru kelas IV para siswa", "guru"),
         ("sahabat karakternya", "sahabat karibnya"),
         ("Sahabat karakternya", "Sahabat karibnya"),
         ("sebagaimana diajarkan dalam materi adalah", "adalah"),
@@ -2780,9 +2849,9 @@ STRICT REQUIREMENTS:
 - Output ONLY pure JSON with escaped newlines (\n) inside strings."#
         )
     } else {
-        let puebi_logic_guard = build_indonesian_puebi_and_logic_guardrail(true);
+        let puebi_logic_guard = build_assessment_logic_guardrail(subject_name);
         format!(
-            r#"Anda adalah pengembang asesmen resmi Kurikulum Merdeka Indonesia yang patuh penuh pada kaidah PUEBI / EYD V & KBBI.
+            r#"Anda adalah pengembang asesmen resmi Kurikulum Merdeka Indonesia spesialis mata pelajaran {subject_name}.
 Buatkan paket penugasan siswa terstruktur untuk mata pelajaran: "{subject_name}", topik: "{topic}", jenjang: "{grade_level}", tingkat kesulitan: "{difficulty}" (Batch ID: {now_ts}).
 
 {subject_guideline}
@@ -4349,16 +4418,16 @@ pub async fn generate_cbt_quiz(
                     "  - MULTIPLE_SELECT: Soal PG Kompleks dengan 'choices' 4-5 opsi dimana 2 atau 3 memiliki \"is_correct\": true.".to_string(),
                 ),
                 "SHORT_ANSWER" => schema_lines.push(
-                    "  - SHORT_ANSWER: Isian singkat 1-3 kata atau angka pasti. 'choices': []. WAJIB isi 'interaction_config': {{ \"accepted_answers\": [\"kunci utama\", \"sinonim\"], \"case_sensitive\": false, \"placeholder\": \"Ketik jawaban singkat...\" }}".to_string(),
+                    "  - SHORT_ANSWER: Isian singkat 1-3 kata atau angka pasti. 'choices': []. WAJIB isi 'interaction_config': { \"accepted_answers\": [\"kunci utama\", \"sinonim\"], \"case_sensitive\": false, \"placeholder\": \"Ketik jawaban singkat...\" }".to_string(),
                 ),
                 "MATCHING" => schema_lines.push(
-                    "  - MATCHING: Menjodohkan. 'question_text' HANYA instruksi singkat (contoh: \"Pasangkan setiap istilah di kiri dengan jawaban yang sesuai di kanan.\"), DILARANG menulis soal PG bertitik-titik \"...\". 'choices': []. WAJIB isi minimal 3 pasangan di 'interaction_config': {{ \"pairs\": [{{\"id\":\"p1\",\"left\":\"Konsep 1\",\"right\":\"Pasangan 1\"}},{{\"id\":\"p2\",\"left\":\"Konsep 2\",\"right\":\"Pasangan 2\"}},{{\"id\":\"p3\",\"left\":\"Konsep 3\",\"right\":\"Pasangan 3\"}}], \"distractors\": [\"1 pengecoh opsional\"] }}".to_string(),
+                    "  - MATCHING: Menjodohkan. 'question_text' HANYA instruksi singkat (contoh: \"Pasangkan setiap istilah di kiri dengan jawaban yang sesuai di kanan.\"), DILARANG menulis soal PG bertitik-titik \"...\". 'choices': []. WAJIB isi minimal 3 pasangan di 'interaction_config': { \"pairs\": [{\"id\":\"p1\",\"left\":\"Konsep 1\",\"right\":\"Pasangan 1\"},{\"id\":\"p2\",\"left\":\"Konsep 2\",\"right\":\"Pasangan 2\"},{\"id\":\"p3\",\"left\":\"Konsep 3\",\"right\":\"Pasangan 3\"}], \"distractors\": [\"1 pengecoh opsional\"] }".to_string(),
                 ),
                 "ORDERING" => schema_lines.push(
-                    "  - ORDERING: Urutkan 4 tahapan kronologi/algoritma secara tepat. 'question_text' HANYA instruksi tugas, DILARANG KERAS menulis daftar bernomor \"1. ... 2. ...\" di 'question_text'! Masukkan langkah HANYA di 'interaction_config': {{ \"instruction\": \"Urutkan tahapan secara tepat.\", \"items\": [{{\"id\":\"s1\",\"text\":\"Tahap 1\",\"correct_order\":1}},{{\"id\":\"s2\",\"text\":\"Tahap 2\",\"correct_order\":2}},{{\"id\":\"s3\",\"text\":\"Tahap 3\",\"correct_order\":3}},{{\"id\":\"s4\",\"text\":\"Tahap 4\",\"correct_order\":4}}] }}".to_string(),
+                    "  - ORDERING: Urutkan 4 tahapan kronologi/algoritma secara tepat. 'question_text' HANYA instruksi tugas, DILARANG KERAS menulis daftar bernomor \"1. ... 2. ...\" di 'question_text'! Masukkan langkah HANYA di 'interaction_config': { \"instruction\": \"Urutkan tahapan secara tepat.\", \"items\": [{\"id\":\"s1\",\"text\":\"Tahap 1\",\"correct_order\":1},{\"id\":\"s2\",\"text\":\"Tahap 2\",\"correct_order\":2},{\"id\":\"s3\",\"text\":\"Tahap 3\",\"correct_order\":3},{\"id\":\"s4\",\"text\":\"Tahap 4\",\"correct_order\":4}] }".to_string(),
                 ),
                 "ESSAY" => schema_lines.push(
-                    "  - ESSAY: Uraian analitis HOTS. 'choices': [], 'interaction_config': {{ \"rubric\": \"...\" }}".to_string(),
+                    "  - ESSAY: Uraian analitis HOTS. 'choices': [], 'interaction_config': { \"rubric\": \"...\" }".to_string(),
                 ),
                 _ => {}
             }
@@ -4395,7 +4464,7 @@ pub async fn generate_cbt_quiz(
 
     let composition_instruction = if wants_variatif {
         format!(
-            "Susun TEPAT {total_questions} butir soal CBT AKM variatif (sertakan proporsi objektif ~{num_mcq} butir dan uraian/HOTS ~{num_essay} butir).\n{variatif_schema_rules}"
+            "Susun TEPAT {total_questions} butir soal CBT AKM variatif sesuai rincian jenis soal berikut.\n{variatif_schema_rules}"
         )
     } else if is_english {
         if is_mixed {
@@ -4433,12 +4502,202 @@ pub async fn generate_cbt_quiz(
         )
     };
 
-    let sample_second_type = if is_mixed && num_essay > 0 {
-        "ESSAY"
+    let active_example_types: Vec<&str> = if wants_variatif && !variatif_list.is_empty() {
+        variatif_list.iter().map(String::as_str).take(2).collect()
+    } else if is_mixed && num_essay > 0 && num_mcq == 0 {
+        vec!["ESSAY"]
+    } else if is_mixed && num_essay > 0 {
+        vec!["MULTIPLE_CHOICE", "ESSAY"]
     } else {
-        "MULTIPLE_CHOICE"
+        vec!["MULTIPLE_CHOICE"]
     };
-    let sample_second_pts = if is_mixed && num_essay > 0 { 20 } else { 10 };
+    let build_json_sample_item = |q_type: &str, idx_num: usize, eng: bool| -> String {
+        match q_type {
+            "SHORT_ANSWER" => {
+                if eng {
+                    format!(
+                        r#"    {{
+      "id": "q{idx_num}",
+      "question_text": "Write a concise short-answer question requiring a 1-3 word/number answer...",
+      "question_type": "SHORT_ANSWER",
+      "choices": [],
+      "interaction_config": {{
+        "accepted_answers": ["exact answer", "synonym"],
+        "case_sensitive": false,
+        "placeholder": "Type short answer..."
+      }},
+      "explanation": "Concise English explanation proving the accepted answer...",
+      "bloom_level": "C2",
+      "points": 10
+    }}"#
+                    )
+                } else {
+                    format!(
+                        r#"    {{
+      "id": "q{idx_num}",
+      "question_text": "Tuliskan pertanyaan isian singkat yang jawabannya pasti (1-3 kata atau angka)...",
+      "question_type": "SHORT_ANSWER",
+      "choices": [],
+      "interaction_config": {{
+        "accepted_answers": ["jawaban singkat utama", "sinonim/variasi"],
+        "case_sensitive": false,
+        "placeholder": "Ketik jawaban singkat..."
+      }},
+      "explanation": "Penjelasan singkat yang membuktikan kunci jawaban isian singkat...",
+      "bloom_level": "C2",
+      "points": 10
+    }}"#
+                    )
+                }
+            }
+            "TRUE_FALSE_MATRIX" => format!(
+                r#"    {{
+      "id": "q{idx_num}",
+      "question_text": "{}",
+      "question_type": "TRUE_FALSE_MATRIX",
+      "choices": [
+        {{ "choice_text": "{}", "is_correct": true }},
+        {{ "choice_text": "{}", "is_correct": false }},
+        {{ "choice_text": "{}", "is_correct": true }}
+      ],
+      "interaction_config": {{
+        "statement_label": "{}",
+        "true_label": "{}",
+        "false_label": "{}"
+      }},
+      "explanation": "{}",
+      "bloom_level": "C3",
+      "points": 10
+    }}"#,
+                if eng { "Determine whether each statement below is True or False." } else { "Tentukan apakah setiap pernyataan berikut Benar atau Salah." },
+                if eng { "Statement 1..." } else { "Pernyataan 1..." },
+                if eng { "Statement 2..." } else { "Pernyataan 2..." },
+                if eng { "Statement 3..." } else { "Pernyataan 3..." },
+                if eng { "Statement" } else { "Pernyataan" },
+                if eng { "True" } else { "Benar" },
+                if eng { "False" } else { "Salah" },
+                if eng { "Explanation for each statement..." } else { "Pembahasan untuk setiap pernyataan..." },
+            ),
+            "MULTIPLE_SELECT" => format!(
+                r#"    {{
+      "id": "q{idx_num}",
+      "question_text": "{}",
+      "question_type": "MULTIPLE_SELECT",
+      "choices": [
+        {{ "choice_text": "Opsi 1", "is_correct": true }},
+        {{ "choice_text": "Opsi 2", "is_correct": true }},
+        {{ "choice_text": "Opsi 3", "is_correct": false }},
+        {{ "choice_text": "Opsi 4", "is_correct": false }}
+      ],
+      "interaction_config": {{}},
+      "explanation": "{}",
+      "bloom_level": "C4",
+      "points": 10
+    }}"#,
+                if eng { "Select all correct statements below (more than one answer)." } else { "Pilih semua pernyataan yang benar berikut ini (lebih dari satu jawaban)." },
+                if eng { "Explanation of the correct statements..." } else { "Pembahasan pernyataan yang benar..." },
+            ),
+            "MATCHING" => format!(
+                r#"    {{
+      "id": "q{idx_num}",
+      "question_text": "{}",
+      "question_type": "MATCHING",
+      "choices": [],
+      "interaction_config": {{
+        "pairs": [
+          {{ "id": "p1", "left": "Premis 1", "right": "Pasangan 1" }},
+          {{ "id": "p2", "left": "Premis 2", "right": "Pasangan 2" }},
+          {{ "id": "p3", "left": "Premis 3", "right": "Pasangan 3" }}
+        ]
+      }},
+      "explanation": "{}",
+      "bloom_level": "C3",
+      "points": 10
+    }}"#,
+                if eng { "Match each item on the left with its correct partner on the right." } else { "Pasangkan setiap istilah di kiri dengan penjelasan yang tepat di kanan." },
+                if eng { "Rationale for each pair..." } else { "Pembahasan pasangan yang tepat..." },
+            ),
+            "ORDERING" => format!(
+                r#"    {{
+      "id": "q{idx_num}",
+      "question_text": "{}",
+      "question_type": "ORDERING",
+      "choices": [],
+      "interaction_config": {{
+        "instruction": "{}",
+        "items": [
+          {{ "id": "s1", "text": "Tahap 1", "correct_order": 1 }},
+          {{ "id": "s2", "text": "Tahap 2", "correct_order": 2 }},
+          {{ "id": "s3", "text": "Tahap 3", "correct_order": 3 }}
+        ]
+      }},
+      "explanation": "{}",
+      "bloom_level": "C3",
+      "points": 10
+    }}"#,
+                if eng { "Arrange the steps below in the correct order." } else { "Urutkan langkah-langkah berikut secara tepat dari awal hingga akhir." },
+                if eng { "Arrange from first to last." } else { "Urutkan dari tahap pertama hingga akhir." },
+                if eng { "Rationale for the sequence..." } else { "Penjelasan urutan langkah yang benar..." },
+            ),
+            "ESSAY" => format!(
+                r#"    {{
+      "id": "q{idx_num}",
+      "question_text": "{}",
+      "question_type": "ESSAY",
+      "choices": [],
+      "interaction_config": {{ "rubric": "{}" }},
+      "explanation": "{}",
+      "bloom_level": "C4",
+      "points": 20
+    }}"#,
+                if eng { "Analytical open-ended essay question..." } else { "Pertanyaan uraian analitis kontekstual..." },
+                if eng { "Key points expected in student's answer..." } else { "Poin utama jawaban yang diharapkan..." },
+                if eng { "Model answer and scoring guide..." } else { "Pedoman jawaban dan rubrik penskoran..." },
+            ),
+            _ => format!(
+                r#"    {{
+      "id": "q{idx_num}",
+      "question_text": "{}",
+      "question_type": "MULTIPLE_CHOICE",
+      "options": {{
+        "A": "{}",
+        "B": "{}",
+        "C": "{}",
+        "D": "{}"
+      }},
+      "correct_key": "B",
+      "explanation": "{}",
+      "bloom_level": "C3",
+      "points": 10
+    }}"#,
+                if eng { "Clear contextual English question..." } else { "Teks butir soal pilihan ganda yang jelas dan kontekstual..." },
+                if eng { "Option A" } else { "Pilihan A" },
+                if eng { "Option B" } else { "Pilihan B" },
+                if eng { "Option C" } else { "Pilihan C" },
+                if eng { "Option D" } else { "Pilihan D" },
+                if eng { "Concise explanation proving why B is correct..." } else { "Pembuktian langkah logis mengapa B benar dan A/C/D salah..." },
+            ),
+        }
+    };
+    let dynamic_samples_json = active_example_types
+        .iter()
+        .enumerate()
+        .map(|(i, qt)| build_json_sample_item(qt, i + 1, is_english))
+        .collect::<Vec<_>>()
+        .join(",\n");
+    let has_mcq_in_batch = !wants_variatif
+        || variatif_list.is_empty()
+        || variatif_list.iter().any(|t| t == "MULTIPLE_CHOICE");
+    let mcq_balance_rule_en = if has_mcq_in_batch {
+        "\n- Distribute correct_key evenly across 'A', 'B', 'C', and 'D' for MULTIPLE_CHOICE items."
+    } else {
+        ""
+    };
+    let mcq_balance_rule_id = if has_mcq_in_batch {
+        "\n- Kunci jawaban PG (correct_key) harus didistribusikan secara acak dan seimbang antara 'A', 'B', 'C', dan 'D'."
+    } else {
+        ""
+    };
 
     let prompt = if is_english {
         format!(
@@ -4452,105 +4711,45 @@ Create EXACTLY {total_questions} DISTINCT, DYNAMIC English questions for {grade_
 {visual_instructions}
 
 CRITICAL REQUIREMENTS:
-- EVERY text field (title, description, question_text, options A/B/C/D, and explanation) MUST be written 100% in natural English (ZERO Indonesian words).
-- 'questions' MUST contain EXACTLY {total_questions} unique items.
-- Distribute correct_key evenly across 'A', 'B', 'C', and 'D'.
+- EVERY text field (title, description, question_text, options/choices, interaction_config, and explanation) MUST be written 100% in natural English (ZERO Indonesian words).
+- 'questions' MUST contain EXACTLY {total_questions} unique items matching ONLY the requested question_type(s).{mcq_balance_rule_en}
 
 Output MUST be pure JSON matching this schema:
 {{
   "title": "CBT Question Set: {topic}",
   "description": "CBT assessment with {total_questions} English questions on {topic} ({subject_name}).",
   "questions": [
-    {{
-      "id": "q1",
-      "question_text": "Clear contextual English question 1...",
-      "question_type": "MULTIPLE_CHOICE",
-      "options": {{
-        "A": "Option A in English",
-        "B": "Option B in English",
-        "C": "Option C in English",
-        "D": "Option D in English"
-      }},
-      "correct_key": "B",
-      "explanation": "Concise English explanation of why B is correct...",
-      "bloom_level": "C3",
-      "points": 10
-    }},
-    {{
-      "id": "q2",
-      "question_text": "Next English question...",
-      "question_type": "{sample_second_type}",
-      "options": {{
-        "A": "Option A in English",
-        "B": "Option B in English",
-        "C": "Option C in English",
-        "D": "Option D in English"
-      }},
-      "correct_key": "C",
-      "explanation": "English explanation or grading rubric...",
-      "bloom_level": "C4",
-      "points": {sample_second_pts}
-    }}
+{dynamic_samples_json}
   ]
 }}
 
 Output ONLY pure JSON with no extra text."#
         )
     } else {
-        let puebi_logic_guard = build_indonesian_puebi_and_logic_guardrail(true);
+        let assessment_logic_guard = build_assessment_logic_guardrail(subject_name);
         format!(
-            r#"Anda adalah tim pembuat bank soal ujian CBT resmi sekolah (Kurikulum Merdeka) yang taat mutlak terhadap logika ilmiah serta kaidah PUEBI / EYD Edisi V & KBBI.
+            r#"Anda adalah tim pembuat bank soal ujian CBT resmi sekolah (Kurikulum Merdeka) spesialis mata pelajaran {subject_name}.
 Buatkan TEPAT {total_questions} butir soal yang BERBEDA, SAHIH SECARA LOGIKA, DINAMIS, dan BERVARIASI untuk jenjang {grade_level} mata pelajaran {subject_name} dengan topik: "{topic}" tingkat kesulitan: {difficulty} (ID Batch: {now_ts}).
 
 {subject_guideline}
 {substantive_rules}
 
-{puebi_logic_guard}
+{assessment_logic_guard}
 
 {composition_instruction}
 {visual_instructions}
 
 PENTING & WAJIB:
-- Array 'questions' HARUS BERISI TEPAT {total_questions} BUTIR SOAL LENGKAP.
-- Setiap soal harus unik, kontekstual, non-ambigu, dan menguji pemahaman mendalam dari materi {topic}.
-- Lakukan verifikasi jawaban terlebih dahulu dan tuliskan pembuktian lengkapnya di 'explanation' agar 'correct_key' / 'is_correct' 100% cocok dengan pembahasan.
-- Kunci jawaban PG (correct_key) harus didistribusikan secara acak dan seimbang antara 'A', 'B', 'C', dan 'D'.
+- Array 'questions' HARUS BERISI TEPAT {total_questions} BUTIR SOAL LENGKAP yang 100% sesuai tipe soal diminta.
+- Setiap soal harus unik, kontekstual, non-ambigu, dan menguji pemahaman nyata mata pelajaran {subject_name} pada materi {topic}.
+- Lakukan verifikasi jawaban terlebih dahulu dan tuliskan pembuktian lengkapnya di 'explanation' agar kunci jawaban 100% cocok dengan pembahasan.{mcq_balance_rule_id}
 
 Format output HARUS berupa JSON murni dengan skema:
 {{
   "title": "Paket Soal CBT: {topic}",
   "description": "Ujian CBT {total_questions} butir soal materi {topic} ({subject_name}).",
   "questions": [
-    {{
-      "id": "q1",
-      "question_text": "Teks butir soal nomor 1 yang jelas dan kontekstual...",
-      "question_type": "MULTIPLE_CHOICE",
-      "options": {{
-        "A": "Pilihan A",
-        "B": "Pilihan B",
-        "C": "Pilihan C",
-        "D": "Pilihan D"
-      }},
-      "correct_key": "B",
-      "explanation": "Pembuktian langkah logis / kaidah EYD V lengkap mengapa B benar dan A/C/D salah...",
-      "bloom_level": "C3",
-      "points": 10
-    }},
-    {{
-      "id": "q2",
-      "question_text": "Teks butir soal berikutnya...",
-      "question_type": "{sample_second_type}",
-      "options": {{
-        "A": "Pilihan A",
-        "B": "Pilihan B",
-        "C": "Pilihan C",
-        "D": "Pilihan D"
-      }},
-      "correct_key": "C",
-      "explanation": "Pedoman jawaban, analisis logis, dan rubrik penskoran...",
-      "bloom_level": "C4",
-      "points": {sample_second_pts}
-    }}
+{dynamic_samples_json}
   ]
 }}
 
@@ -4558,10 +4757,13 @@ Output HANYA JSON tanpa teks pembuka atau penutup."#
         )
     };
 
+    let is_bahasa_indo = subject_name.to_ascii_lowercase().contains("indonesia");
     let system_prompt = if is_english {
-        "You are a professional English CBT exam author producing 100% English question banks in strict valid JSON with zero Indonesian and logically verified single-correct answer keys."
+        "You are a professional English CBT exam author producing 100% English question banks in strict valid JSON with zero Indonesian and logically verified answer keys."
+    } else if is_bahasa_indo {
+        "You are a professional Indonesian Language (Bahasa Indonesia) CBT exam author producing logically verified JSON question banks strictly adhering to PUEBI / EYD V and KBBI grammar rules."
     } else {
-        "You are a professional Indonesian CBT exam author producing logically verified JSON question banks strictly adhering to PUEBI / EYD V and KBBI grammar rules, with complete step-by-step explanations matching every answer key."
+        "You are a professional Indonesian Kurikulum Merdeka CBT exam author producing subject-isolated, logically verified JSON question banks in exact requested question_type schemas with complete step-by-step explanations matching every answer key."
     };
 
     #[derive(Deserialize)]
@@ -4982,29 +5184,89 @@ Output HANYA JSON tanpa teks pembuka atau penutup."#
                 cfg_map.remove("pairs");
             }
         } else if resolved_qtype == "SHORT_ANSWER" {
-            let mut accepted: Vec<String> = cfg_map
-                .get("accepted_answers")
-                .or_else(|| q_val.get("accepted_answers"))
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if accepted.is_empty() {
-                for key in ["answer", "correct_answer"] {
-                    if let Some(s) = q_val.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                        accepted.push(s.to_string());
-                        break;
+            let mut accepted: Vec<String> = Vec::new();
+            let push_from_val = |val: &serde_json::Value, dst: &mut Vec<String>| {
+                if let Some(arr) = val.as_array() {
+                    for item in arr {
+                        let s = json_value_to_string(item);
+                        let t = s.trim();
+                        if !t.is_empty() && !dst.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                            dst.push(t.to_string());
+                        }
                     }
+                } else if let Some(s) = val.as_str() {
+                    for part in s.split([';', '|']) {
+                        let t = part.trim();
+                        if !t.is_empty() && !dst.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                            dst.push(t.to_string());
+                        }
+                    }
+                } else if val.is_number() {
+                    let s = val.to_string();
+                    if !dst.iter().any(|x| x.eq_ignore_ascii_case(&s)) {
+                        dst.push(s);
+                    }
+                }
+            };
+
+            for key in [
+                "accepted_answers",
+                "correct_answers",
+                "answers",
+                "answer",
+                "correct_answer",
+                "kunci_jawaban",
+                "jawaban",
+                "expected_answer",
+            ] {
+                if let Some(v) = cfg_map.get(key) {
+                    push_from_val(v, &mut accepted);
+                }
+                if accepted.is_empty() {
+                    if let Some(v) = q_val.get(key) {
+                        push_from_val(v, &mut accepted);
+                    }
+                }
+            }
+            if accepted.is_empty() {
+                if let Some(ck) = q_val.get("correct_key").and_then(|v| v.as_str()) {
+                    let t = ck.trim();
+                    let is_single_mcq_letter = t.len() == 1
+                        && matches!(t.to_ascii_uppercase().as_str(), "A" | "B" | "C" | "D" | "E");
+                    if !t.is_empty() && !is_single_mcq_letter {
+                        accepted.push(t.to_string());
+                    }
+                }
+            }
+            if accepted.is_empty() && !choices.is_empty() {
+                if let Some(marked) = choices.iter().find(|c| c.is_correct) {
+                    if !marked.choice_text.trim().is_empty() {
+                        accepted.push(marked.choice_text.trim().to_string());
+                    }
+                } else if choices.len() == 1 && !choices[0].choice_text.trim().is_empty() {
+                    accepted.push(choices[0].choice_text.trim().to_string());
                 }
             }
             if !accepted.is_empty() {
                 cfg_map.insert(
                     "accepted_answers".to_string(),
-                    serde_json::Value::Array(accepted.into_iter().map(serde_json::Value::String).collect()),
+                    serde_json::Value::Array(
+                        accepted.into_iter().map(serde_json::Value::String).collect(),
+                    ),
                 );
+                cfg_map
+                    .entry("case_sensitive".to_string())
+                    .or_insert(serde_json::Value::Bool(false));
+                cfg_map
+                    .entry("placeholder".to_string())
+                    .or_insert(serde_json::Value::String(
+                        if is_english {
+                            "Type short answer..."
+                        } else {
+                            "Ketik jawaban singkat..."
+                        }
+                        .to_string(),
+                    ));
                 choices.clear();
                 correct_key = String::new();
             } else {

@@ -1027,6 +1027,50 @@ fn token_matches_grade_num(tok: &str, nums: &[&str]) -> bool {
     false
 }
 
+fn extract_exact_grade_number(tokens: &[&str]) -> Option<u8> {
+    let parse_grade_tok = |tok: &str| -> Option<u8> {
+        let base = if tok.len() >= 2
+            && tok.as_bytes().last().map(|b| b.is_ascii_alphabetic()).unwrap_or(false)
+            && tok[..tok.len() - 1].chars().all(|c| c.is_ascii_digit())
+        {
+            &tok[..tok.len() - 1]
+        } else {
+            tok
+        };
+        match base {
+            "i" | "1" => Some(1),
+            "ii" | "2" => Some(2),
+            "iii" | "3" => Some(3),
+            "iv" | "4" => Some(4),
+            "v" | "5" => Some(5),
+            "vi" | "6" => Some(6),
+            "vii" | "7" => Some(7),
+            "viii" | "8" => Some(8),
+            "ix" | "9" => Some(9),
+            "x" | "10" => Some(10),
+            "xi" | "11" => Some(11),
+            "xii" | "12" => Some(12),
+            _ => None,
+        }
+    };
+
+    let mut found: Vec<u8> = Vec::new();
+    for w in tokens.windows(2) {
+        if w[0] == "kelas" || w[0] == "kls" {
+            if let Some(n) = parse_grade_tok(w[1]) {
+                if !found.contains(&n) {
+                    found.push(n);
+                }
+            }
+        }
+    }
+    if found.len() == 1 {
+        Some(found[0])
+    } else {
+        None
+    }
+}
+
 fn book_grade_band_compatible(title_or_meta: &str, grade: &str, question: &str) -> bool {
     let target = format!("{grade} {question}").to_ascii_lowercase();
     let lower = title_or_meta.to_ascii_lowercase();
@@ -1120,6 +1164,16 @@ fn book_grade_band_compatible(title_or_meta: &str, grade: &str, question: &str) 
         }
     } else if is_senior_target && !is_elementary_target && !is_junior_target {
         if doc_is_elementary || doc_is_junior {
+            return false;
+        }
+    }
+
+    // If target specifies an exact grade (e.g. Paket A Kelas 4) and material specifies a DIFFERENT exact grade (e.g. Kelas 6), reject
+    if let (Some(target_num), Some(doc_num)) = (
+        extract_exact_grade_number(&target_tokens),
+        extract_exact_grade_number(&tokens),
+    ) {
+        if target_num != doc_num {
             return false;
         }
     }
