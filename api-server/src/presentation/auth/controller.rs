@@ -990,7 +990,15 @@ async fn get_me(
     let record = sqlx::query(
         r#"
         SELECT u.id, u.email, u.full_name, u.avatar_url, u.is_active, u.created_at, u.username,
-               COALESCE(r.name, 'Administrator') as role_name,
+               COALESCE(
+                 r.name,
+                 CASE
+                   WHEN EXISTS (SELECT 1 FROM teachers t WHERE t.user_id = u.id) THEN 'Guru'
+                   WHEN EXISTS (SELECT 1 FROM guardians g WHERE g.user_id = u.id) THEN 'Wali Murid'
+                   WHEN EXISTS (SELECT 1 FROM staff st WHERE st.user_id = u.id) THEN 'Staff'
+                   ELSE 'Siswa'
+                 END
+               ) as role_name,
                COALESCE(
                  (SELECT s.nisn FROM students s WHERE s.user_id = u.id ORDER BY s.updated_at DESC LIMIT 1),
                  (SELECT t.nip FROM teachers t WHERE t.user_id = u.id ORDER BY t.updated_at DESC LIMIT 1),
@@ -1146,7 +1154,7 @@ async fn get_me(
                 full_name: r.get("full_name"),
                 role: r
                     .get::<Option<String>, _>("role_name")
-                    .unwrap_or_else(|| "Administrator".to_string()),
+                    .unwrap_or_else(|| "Siswa".to_string()),
                 is_active: r.get("is_active"),
                 created_at: r.get("created_at"),
                 school_name: school_info.as_ref().map(|s| s.name.clone()),
@@ -1165,9 +1173,9 @@ async fn get_me(
         }
         None => AuthUserDto {
             id: actor_id,
-            email: "admin@schoolos.com".to_string(),
-            full_name: "Admin Sistem".to_string(),
-            role: "Administrator".to_string(),
+            email: "user@schoolos.com".to_string(),
+            full_name: "Pengguna".to_string(),
+            role: "Siswa".to_string(),
             is_active: true,
             created_at: chrono::Utc::now(),
             school_name: school_info.as_ref().map(|s| s.name.clone()),
