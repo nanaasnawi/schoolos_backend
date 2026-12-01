@@ -265,6 +265,13 @@ async fn calculate_dynamic_student_progress(
         SELECT COUNT(*)::int
         FROM assignments
         WHERE tenant_id = $1 AND deleted_at IS NULL
+          AND is_active = true
+          AND status NOT IN ('archived', 'cancelled')
+          AND (release_at IS NULL OR release_at <= NOW())
+          AND (
+              status IN ('published', 'active', 'closed')
+              OR (status IN ('draft', 'scheduled') AND release_at IS NOT NULL AND release_at <= NOW())
+          )
           AND (class_id IS NULL OR class_id = $2)
         "#,
     )
@@ -1370,10 +1377,11 @@ async fn calculate_student_study_tracker(
         WHERE a.tenant_id = $1 
           AND a.deleted_at IS NULL 
           AND a.is_active = true
+          AND a.status NOT IN ('archived', 'cancelled')
           AND (a.release_at IS NULL OR a.release_at <= NOW())
           AND (
               a.status IN ('published', 'active', 'closed')
-              OR (a.release_at IS NOT NULL AND a.release_at <= NOW())
+              OR (a.status IN ('draft', 'scheduled') AND a.release_at IS NOT NULL AND a.release_at <= NOW())
           )
           AND (
               a.class_id IS NULL
@@ -1807,10 +1815,11 @@ async fn calculate_student_study_tracker(
         WHERE a.tenant_id = $1 
           AND a.deleted_at IS NULL 
           AND a.is_active = true
+          AND a.status NOT IN ('archived', 'cancelled')
           AND (a.release_at IS NULL OR a.release_at <= NOW())
           AND (
               a.status IN ('published', 'active')
-              OR (a.release_at IS NOT NULL AND a.release_at <= NOW())
+              OR (a.status IN ('draft', 'scheduled') AND a.release_at IS NOT NULL AND a.release_at <= NOW())
           )
           AND (
               a.class_id IS NULL

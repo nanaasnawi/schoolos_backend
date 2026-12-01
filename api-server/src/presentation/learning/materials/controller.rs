@@ -660,32 +660,14 @@ async fn list(
         None
     };
 
-    let is_teacher = !is_admin && (
-        req_ctx
-            .actor
-            .as_ref()
-            .map(|a| {
-                a.roles.iter().any(|r| {
-                    let n = r.name.to_lowercase();
-                    n.contains("guru") || n.contains("teacher") || n.contains("pengajar")
-                })
-            })
-            .unwrap_or(false)
-            || resolved_actor_teacher_id.is_some()
-    );
-
-    let is_student = !is_admin
-        && !is_teacher
-        && req_ctx
-            .actor
-            .as_ref()
-            .map(|a| {
-                a.roles.iter().any(|r| {
-                    let n = r.name.to_lowercase();
-                    n == "siswa" || n.contains("student") || n == "murid"
-                })
-            })
-            .unwrap_or(false);
+    let actor_role = crate::authorization_helpers::AuthorizationScope::classify_learning_actor(
+        &ctx.pool,
+        &req_ctx,
+    )
+    .await;
+    let is_admin = actor_role == crate::authorization_helpers::LearningActorRole::Admin;
+    let is_teacher = actor_role == crate::authorization_helpers::LearningActorRole::Teacher;
+    let is_student = actor_role.is_student_or_parent();
 
     let items: Vec<LearningMaterialResponse> = if is_teacher {
         // Teacher strictly sees only their own materials:
@@ -949,16 +931,6 @@ async fn get_by_id(
     })?;
 
     let actor_id = req_ctx.actor.as_ref().map(|a| a.id);
-    let is_admin = req_ctx
-        .actor
-        .as_ref()
-        .map(|a| {
-            a.roles.iter().any(|r| {
-                let n = r.name.to_lowercase();
-                n.contains("admin") || n.contains("kepala sekolah") || n.contains("kepala") || n.contains("operator") || n.contains("staff") || n.contains("staf")
-            })
-        })
-        .unwrap_or(false);
 
     let resolved_actor_teacher_id = if let Some(aid) = actor_id {
         crate::authorization_helpers::AuthorizationScope::resolve_teacher_id(
@@ -973,30 +945,14 @@ async fn get_by_id(
         None
     };
 
-    let is_teacher = !is_admin && (
-        req_ctx
-            .actor
-            .as_ref()
-            .map(|a| {
-                a.roles.iter().any(|r| {
-                    let n = r.name.to_lowercase();
-                    n.contains("guru") || n.contains("teacher") || n.contains("pengajar")
-                })
-            })
-            .unwrap_or(false)
-            || resolved_actor_teacher_id.is_some()
-    );
-
-    let is_student = req_ctx
-        .actor
-        .as_ref()
-        .map(|a| {
-            a.roles.iter().any(|r| {
-                let n = r.name.to_lowercase();
-                n == "siswa" || n.contains("student")
-            })
-        })
-        .unwrap_or(false);
+    let actor_role = crate::authorization_helpers::AuthorizationScope::classify_learning_actor(
+        &ctx.pool,
+        &req_ctx,
+    )
+    .await;
+    let is_admin = actor_role == crate::authorization_helpers::LearningActorRole::Admin;
+    let is_teacher = actor_role == crate::authorization_helpers::LearningActorRole::Teacher;
+    let is_student = actor_role.is_student_or_parent();
 
     if is_teacher {
         let owns = sqlx::query_scalar::<_, bool>(

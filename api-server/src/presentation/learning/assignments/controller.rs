@@ -31,9 +31,11 @@ use super::dto::{
 };
 
 use crate::{
+    authorization_helpers::{AuthorizationScope, LearningActorRole},
     bootstrap::ApplicationContext, error::ApiError, extractors::RequestContext,
     response::ApiResponse,
 };
+use chrono::{DateTime, Utc};
 use school_core::learning::application::assignment::{
     archive_assignment::ArchiveAssignmentCommand, close_assignment::CloseAssignmentCommand,
     create_assignment::CreateAssignmentCommand, delete_assignment::DeleteAssignmentCommand,
@@ -58,6 +60,52 @@ pub fn assignment_routes() -> Router<ApplicationContext> {
 }
 
 static INTERACTION_CONFIG_READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+
+fn is_assignment_released_for_student(
+    raw_status: &str,
+    is_active: bool,
+    release_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    let st = raw_status.trim().to_ascii_lowercase();
+    if matches!(st.as_str(), "archived" | "cancelled") {
+        return false;
+    }
+    if release_at.is_some_and(|r| r > now) {
+        return false;
+    }
+    if matches!(st.as_str(), "draft" | "scheduled") {
+        return is_active && release_at.is_some_and(|r| r <= now);
+    }
+    if st == "closed" {
+        return true;
+    }
+    is_active && matches!(st.as_str(), "published" | "active")
+}
+
+fn validate_assignment_submittable(
+    raw_status: &str,
+    is_active: bool,
+    release_at: Option<DateTime<Utc>>,
+    due_at: Option<DateTime<Utc>>,
+    allow_late_submission: Option<bool>,
+    now: DateTime<Utc>,
+) -> Result<(), &'static str> {
+    if release_at.is_some_and(|r| r > now) {
+        return Err("Tugas ini masih terjadwal tayang dan belum dibuka untuk dikerjakan.");
+    }
+    if !is_assignment_released_for_student(raw_status, is_active, release_at, now) || !is_active {
+        return Err("Tugas ini masih berstatus draft atau nonaktif dan belum diterbitkan.");
+    }
+    let st = raw_status.trim().to_ascii_lowercase();
+    if st == "closed" {
+        return Err("Masa pengumpulan tugas ini sudah ditutup oleh guru.");
+    }
+    if allow_late_submission == Some(false) && due_at.is_some_and(|d| d <= now) {
+        return Err("Tenggat waktu tugas ini telah berakhir dan tidak menerima pengumpulan susulan.");
+    }
+    Ok(())
+}
 
 async fn ensure_interaction_config_column(_pool: &sqlx::PgPool) {
     // Schema managed exclusively via SQLx migrations (20261125020000_add_multitenant_hot_indexes_and_analytics_projection.sql).
@@ -592,47 +640,10 @@ async fn list(
     crate::presentation::learning::grade_sync::ensure_grade_sync_schema(&ctx.pool).await;
 
     let actor_id = req_ctx.actor.as_ref().map(|a| a.id);
-    let is_teacher = req_ctx
-        .actor
-        .as_ref()
-        .map(|a| {
-            a.roles.iter().any(|r| {
-                let n = r.name.to_lowercase();
-                n.contains("guru") || n.contains("teacher") || n.contains("pengajar")
-            })
-        })
-        .unwrap_or(false)
-        || crate::authorization_helpers::AuthorizationScope::resolve_teacher_id(
-            &ctx.pool,
-            req_ctx.tenant_id,
-            actor_id.unwrap_or_default(),
-        )
-        .await
-        .ok()
-        .flatten()
-        .is_some();
-    let is_parent = req_ctx
-        .actor
-        .as_ref()
-        .map(|a| {
-            a.roles.iter().any(|r| {
-                let n = r.name.to_lowercase();
-                n.contains("wali")
-                    || n.contains("parent")
-                    || n.contains("guardian")
-                    || n.contains("ortu")
-            })
-        })
-        .unwrap_or(false);
-    let is_student = !is_parent
-        && !is_teacher
-        && req_ctx
-            .actor
-            .as_ref()
-            .map(|a| a.roles.iter().any(|r| r.name == "Siswa"))
-            .unwrap_or(false);
+    let actor_role = AuthorizationScope::classify_learning_actor(&ctx.pool, &req_ctx).await;
 
-    let mut items: Vec<AssignmentResponse> = if is_teacher {
+    let mut items: Vec<AssignmentResponse> = match actor_role {
+        LearningActorRole::Teacher => {
         let rows = sqlx::query(
             r#"
             SELECT 
@@ -762,7 +773,8 @@ async fn list(
                 questions: Vec::new(),
             })
             .collect()
-    } else if is_student || is_parent {
+        }
+        LearningActorRole::Student | LearningActorRole::Parent => {
         let rows = sqlx::query(
             r#"
             SELECT 
@@ -833,10 +845,11 @@ async fn list(
             WHERE a.tenant_id = $1 
               AND a.deleted_at IS NULL
               AND a.is_active = true
+              AND a.status NOT IN ('archived', 'cancelled')
               AND (a.release_at IS NULL OR a.release_at <= NOW())
               AND (
                   a.status IN ('published', 'active', 'closed')
-                  OR (a.release_at IS NOT NULL AND a.release_at <= NOW())
+                  OR (a.status IN ('draft', 'scheduled') AND a.release_at IS NOT NULL AND a.release_at <= NOW())
               )
               AND (
                   a.class_id IS NULL
@@ -904,7 +917,8 @@ async fn list(
                 questions: Vec::new(),
             })
             .collect()
-    } else {
+        }
+        LearningActorRole::Admin => {
         let rows = sqlx::query(
             r#"
             SELECT 
@@ -1030,6 +1044,7 @@ async fn list(
                 questions: Vec::new(),
             })
             .collect()
+        }
     };
 
     if !items.is_empty() {
@@ -1097,6 +1112,7 @@ async fn get_by_id(
         SELECT 
             a.id, a.tenant_id, a.lesson_id, a.title, a.description, a.instructions,
             a.max_score, a.due_at, a.assignment_type,
+            a.status as raw_status,
             COALESCE(
                 (
                     SELECT sub.status 
@@ -1207,13 +1223,25 @@ async fn get_by_id(
             )
             .await?;
 
-            let is_student = req_ctx
-                .actor
-                .as_ref()
-                .map(|a| a.roles.iter().any(|r| r.name == "Siswa"))
-                .unwrap_or(false);
+            let actor_role = AuthorizationScope::classify_learning_actor(&ctx.pool, &req_ctx).await;
+            let is_student_or_parent = actor_role.is_student_or_parent();
+            let raw_status: String = r.try_get("raw_status").unwrap_or_else(|_| "draft".to_string());
+            let is_active: bool = r.try_get("is_active").unwrap_or(true);
+            let release_at: Option<DateTime<Utc>> = r.try_get("release_at").ok().flatten();
 
-            let questions = fetch_assignment_questions(&ctx.pool, id, is_student)
+            if is_student_or_parent
+                && !is_assignment_released_for_student(&raw_status, is_active, release_at, Utc::now())
+            {
+                return Err(ApiError::new(
+                    school_core::common::error::ApplicationError::Forbidden(
+                        school_core::common::error_code::ErrorCode::AuthPermissionDenied,
+                        "Tugas ini masih berstatus draft atau terjadwal dan belum diterbitkan untuk siswa.".to_string(),
+                    ),
+                    &req_ctx.request_id,
+                ));
+            }
+
+            let questions = fetch_assignment_questions(&ctx.pool, id, is_student_or_parent)
                 .await
                 .unwrap_or_default();
 
@@ -1328,28 +1356,30 @@ async fn update(
                 Some(&assignment.title),
             )
         });
-        let (new_status, new_release_at, mark_dispatched) = if is_activating {
-            (Some("published"), Some(chrono::Utc::now()), true)
+        let (new_status, new_release_at, mark_dispatched, clear_release_at, next_is_active) = if is_activating {
+            (Some("published"), Some(chrono::Utc::now()), true, false, true)
         } else if let Some(release_at) = payload.release_at {
             let is_sched = release_at > chrono::Utc::now();
             let s = if is_sched { "draft" } else { "published" };
-            (Some(s), Some(release_at), !is_sched)
+            (Some(s), Some(release_at), !is_sched, false, true)
         } else if let Some(ts) = target_status {
-            (Some(ts), None, false)
+            let clear_rel = ts.eq_ignore_ascii_case("draft");
+            let active_flag = !matches!(ts.to_ascii_lowercase().as_str(), "archived" | "cancelled");
+            (Some(ts), None, false, clear_rel, active_flag)
         } else {
-            (None, None, false)
+            (None, None, false, false, true)
         };
 
         let _ = sqlx::query(
             r#"UPDATE assignments 
                SET status = COALESCE($1, status), 
-                   release_at = COALESCE($2, release_at), 
+                   release_at = CASE WHEN $9 THEN NULL ELSE COALESCE($2, release_at) END, 
                    notification_dispatched = CASE WHEN $3 = true THEN true ELSE notification_dispatched END,
                    subject_id = COALESCE($5, subject_id),
                    teacher_id = COALESCE($6, teacher_id),
                    class_id = COALESCE($7, class_id),
                    assessment_category = COALESCE($8, assessment_category),
-                   is_active = true,
+                   is_active = $10,
                    updated_at = NOW() 
                WHERE id = $4"#
         )
@@ -1361,6 +1391,8 @@ async fn update(
         .bind(payload.teacher_id)
         .bind(payload.class_id)
         .bind(norm_cat)
+        .bind(clear_release_at)
+        .bind(next_is_active)
         .execute(&ctx.pool)
         .await;
 
@@ -1683,6 +1715,11 @@ async fn submit(
             a.class_id,
             a.teacher_id,
             a.created_by,
+            a.status,
+            a.is_active,
+            a.release_at,
+            a.due_at,
+            a.allow_late_submission,
             COALESCE(a.title, 'Tugas') AS title,
             (a.due_at IS NOT NULL AND a.due_at <= NOW()) AS is_past_due,
             c.name AS class_name,
@@ -1719,6 +1756,15 @@ async fn submit(
     let assignment_class_id: Option<Uuid> = assignment.get("class_id");
     let assignment_teacher_id: Option<Uuid> = assignment.get("teacher_id");
     let assignment_created_by: Option<Uuid> = assignment.get("created_by");
+    let assignment_status: String = assignment
+        .try_get("status")
+        .unwrap_or_else(|_| "draft".to_string());
+    let assignment_is_active: bool = assignment.try_get("is_active").unwrap_or(true);
+    let assignment_release_at: Option<DateTime<Utc>> =
+        assignment.try_get("release_at").ok().flatten();
+    let assignment_due_at: Option<DateTime<Utc>> = assignment.try_get("due_at").ok().flatten();
+    let assignment_allow_late: Option<bool> =
+        assignment.try_get("allow_late_submission").ok().flatten();
     let assignment_title: String = assignment.get("title");
     let assignment_is_past_due: bool = assignment.try_get("is_past_due").unwrap_or(false);
     let assignment_class_name: Option<String> = assignment.try_get("class_name").ok().flatten();
@@ -1735,6 +1781,23 @@ async fn submit(
         assignment_created_by,
     )
     .await?;
+
+    if let Err(reason) = validate_assignment_submittable(
+        &assignment_status,
+        assignment_is_active,
+        assignment_release_at,
+        assignment_due_at,
+        assignment_allow_late,
+        Utc::now(),
+    ) {
+        return Err(ApiError::new(
+            school_core::common::error::ApplicationError::Forbidden(
+                school_core::common::error_code::ErrorCode::AuthPermissionDenied,
+                reason.to_string(),
+            ),
+            &req_ctx.request_id,
+        ));
+    }
 
     let actor_id = req_ctx.actor.as_ref().map(|a| a.id).unwrap_or_default();
     let student_id = crate::authorization_helpers::AuthorizationScope::resolve_student_id(
@@ -2115,22 +2178,9 @@ async fn get_submissions(
     .await?;
 
     let actor_id = req_ctx.actor.as_ref().map(|a| a.id).unwrap_or_default();
-    let is_student = req_ctx
-        .actor
-        .as_ref()
-        .map(|a| a.roles.iter().any(|r| r.name == "Siswa"))
-        .unwrap_or(false);
-    let is_parent = req_ctx
-        .actor
-        .as_ref()
-        .map(|a| {
-            a.roles
-                .iter()
-                .any(|r| r.name == "Wali Murid" || r.name == "Orang Tua")
-        })
-        .unwrap_or(false);
+    let actor_role = AuthorizationScope::classify_learning_actor(&ctx.pool, &req_ctx).await;
 
-    let rows = if is_student || is_parent {
+    let rows = if actor_role.is_student_or_parent() {
         let student_db_id = crate::authorization_helpers::AuthorizationScope::resolve_student_id(
             &ctx.pool,
             req_ctx.tenant_id,
@@ -2700,4 +2750,48 @@ async fn grade(
     resp.answers = answers;
 
     Ok(Json(ApiResponse::success(resp, req_ctx.request_id)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    #[test]
+    fn student_cannot_access_or_submit_scheduled_future_assignment() {
+        let now = Utc::now();
+        let future = Some(now + Duration::hours(16));
+
+        assert!(!is_assignment_released_for_student("scheduled", true, future, now));
+        assert!(!is_assignment_released_for_student("draft", true, future, now));
+        assert!(!is_assignment_released_for_student("published", true, future, now));
+
+        assert!(validate_assignment_submittable("scheduled", true, future, None, Some(true), now).is_err());
+        assert!(validate_assignment_submittable("draft", true, future, None, Some(true), now).is_err());
+    }
+
+    #[test]
+    fn student_cannot_access_or_submit_manual_draft_or_archived() {
+        let now = Utc::now();
+
+        assert!(!is_assignment_released_for_student("draft", true, None, now));
+        assert!(!is_assignment_released_for_student("scheduled", true, None, now));
+        assert!(!is_assignment_released_for_student("archived", true, Some(now - Duration::hours(1)), now));
+        assert!(!is_assignment_released_for_student("published", false, Some(now - Duration::hours(1)), now));
+
+        assert!(validate_assignment_submittable("draft", true, None, None, Some(true), now).is_err());
+        assert!(validate_assignment_submittable("closed", true, Some(now - Duration::hours(2)), None, Some(false), now).is_err());
+    }
+
+    #[test]
+    fn released_assignment_is_accessible_and_submittable() {
+        let now = Utc::now();
+        let past_release = Some(now - Duration::minutes(5));
+        let future_due = Some(now + Duration::days(2));
+
+        assert!(is_assignment_released_for_student("published", true, past_release, now));
+        assert!(is_assignment_released_for_student("scheduled", true, past_release, now));
+        assert!(validate_assignment_submittable("published", true, past_release, future_due, Some(true), now).is_ok());
+        assert!(validate_assignment_submittable("scheduled", true, past_release, future_due, Some(true), now).is_ok());
+    }
 }

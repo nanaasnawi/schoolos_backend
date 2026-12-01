@@ -5,9 +5,103 @@ use crate::{error::ApiError, extractors::RequestContext};
 use school_core::common::error::ApplicationError;
 use school_core::common::error_code::ErrorCode;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LearningActorRole {
+    Admin,
+    Teacher,
+    Parent,
+    Student,
+}
+
+impl LearningActorRole {
+    pub fn is_student_or_parent(self) -> bool {
+        matches!(self, Self::Student | Self::Parent)
+    }
+}
+
+pub fn is_admin_role_name(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    n == "tu"
+        || n.contains("admin")
+        || n.contains("kepala")
+        || n.contains("principal")
+        || n.contains("operator")
+        || n.contains("staff")
+        || n.contains("staf")
+        || n.contains("bendahara")
+        || n.contains("tata usaha")
+}
+
+pub fn is_teacher_role_name(name: &str) -> bool {
+    if is_admin_role_name(name) {
+        return false;
+    }
+    let n = name.trim().to_ascii_lowercase();
+    n.contains("guru")
+        || n.contains("teacher")
+        || n.contains("pengajar")
+        || n.contains("tutor")
+        || n.contains("pamong")
+        || n.contains("pendidik")
+        || n.contains("wali kelas")
+}
+
+pub fn is_parent_role_name(name: &str) -> bool {
+    if is_admin_role_name(name) || is_teacher_role_name(name) {
+        return false;
+    }
+    let n = name.trim().to_ascii_lowercase();
+    n.contains("wali") || n.contains("parent") || n.contains("guardian") || n.contains("ortu") || n.contains("orang tua")
+}
+
+pub fn is_student_role_name(name: &str) -> bool {
+    if is_admin_role_name(name) || is_teacher_role_name(name) || is_parent_role_name(name) {
+        return false;
+    }
+    let n = name.trim().to_ascii_lowercase();
+    n.contains("siswa")
+        || n.contains("student")
+        || n.contains("murid")
+        || n.contains("warga")
+        || n.contains("belajar")
+        || n.contains("santri")
+}
+
 pub struct AuthorizationScope;
 
 impl AuthorizationScope {
+    /// Fail-closed actor classification across learning endpoints.
+    /// Non-admin, non-teacher, non-parent actors (including Warga Belajar and roleless student rows)
+    /// always classify as `Student` so they can never fall through to admin queries.
+    pub async fn classify_learning_actor(
+        pool: &PgPool,
+        req_ctx: &RequestContext,
+    ) -> LearningActorRole {
+        let Some(actor) = &req_ctx.actor else {
+            return LearningActorRole::Student;
+        };
+
+        if actor.roles.iter().any(|r| is_admin_role_name(&r.name)) {
+            return LearningActorRole::Admin;
+        }
+
+        let has_teacher_role = actor.roles.iter().any(|r| is_teacher_role_name(&r.name));
+        if has_teacher_role
+            || Self::resolve_teacher_id(pool, req_ctx.tenant_id, actor.id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            return LearningActorRole::Teacher;
+        }
+
+        if actor.roles.iter().any(|r| is_parent_role_name(&r.name)) {
+            return LearningActorRole::Parent;
+        }
+
+        LearningActorRole::Student
+    }
     /// Resolve the students.id from an authenticated actor's user_id within a tenant
     pub async fn resolve_student_id(
         pool: &PgPool,
@@ -177,44 +271,15 @@ impl AuthorizationScope {
             }
         };
 
-        // 2. Admins, Principals, Staff have tenant-wide read access
-        let is_admin = actor.roles.iter().any(|r| {
-            let n = r.name.to_lowercase();
-            n.contains("admin")
-                || n.contains("kepala")
-                || n.contains("operator")
-                || n.contains("staf")
-                || n.contains("staff")
-        });
-        if is_admin {
+        // 2. Role Classification (Fail-Closed: never promote unknown/Warga Belajar roles to Admin)
+        let role_kind = Self::classify_learning_actor(pool, req_ctx).await;
+        if role_kind == LearningActorRole::Admin {
             return Ok(());
         }
 
-        let is_teacher = actor.roles.iter().any(|r| {
-            let n = r.name.to_lowercase();
-            n.contains("guru") || n.contains("teacher") || n.contains("pengajar")
-        }) || Self::resolve_teacher_id(pool, req_ctx.tenant_id, actor.id)
-            .await
-            .ok()
-            .flatten()
-            .is_some();
-        let is_parent = actor.roles.iter().any(|r| {
-            let n = r.name.to_lowercase();
-            n.contains("wali")
-                || n.contains("parent")
-                || n.contains("guardian")
-                || n.contains("ortu")
-        });
-        let is_student = !is_parent
-            && !is_teacher
-            && (actor.roles.iter().any(|r| {
-                let n = r.name.to_lowercase();
-                n == "siswa" || n == "student" || n == "murid" || n.contains("siswa")
-            }) || Self::resolve_student_id(pool, req_ctx.tenant_id, actor.id)
-                .await
-                .ok()
-                .flatten()
-                .is_some());
+        let is_teacher = role_kind == LearningActorRole::Teacher;
+        let is_parent = role_kind == LearningActorRole::Parent;
+        let is_student = role_kind == LearningActorRole::Student;
 
         // 3. Teacher Access Check (Strict Cross-Teacher Isolation)
         if is_teacher {
