@@ -843,6 +843,32 @@ async fn get_schedule_compliance(
     let today = now_utc.date_naive();
     let target_date = filter.date.unwrap_or(today);
 
+    if let Ok(Some(closure)) =
+        crate::presentation::academic::context::controller::get_active_kbm_closure_state(
+            &ctx.pool,
+            req_ctx.tenant_id,
+        )
+        .await
+    {
+        if closure.is_closed_for_date(Some(target_date)) {
+            return Ok(Json(ApiResponse::success(
+                ScheduleComplianceResponse {
+                    date: target_date,
+                    total_scheduled: 0,
+                    completed_count: 0,
+                    in_progress_count: 0,
+                    scheduled_count: 0,
+                    substituted_count: 0,
+                    cancelled_count: 0,
+                    overdue_unrecorded_count: 0,
+                    compliance_rate: 0.0,
+                    items: Vec::new(),
+                },
+                req_ctx.request_id,
+            )));
+        }
+    }
+
     let day_name = match target_date.weekday() {
         chrono::Weekday::Mon => "senin",
         chrono::Weekday::Tue => "selasa",

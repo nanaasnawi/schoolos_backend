@@ -134,6 +134,18 @@ impl SmartReminderWorker {
             JOIN subjects sub ON sub.id = cs.subject_id
             WHERE cs.day_of_week ILIKE $1 
               AND cs.deleted_at IS NULL
+              AND NOT COALESCE(
+                  (
+                      SELECT ay.kbm_is_closed
+                      FROM academic_years ay
+                      WHERE ay.tenant_id = cs.tenant_id
+                        AND ay.is_active = TRUE
+                        AND ay.deleted_at IS NULL
+                      ORDER BY ay.updated_at DESC
+                      LIMIT 1
+                  ),
+                  FALSE
+              )
             "#,
         )
         .bind(current_day)
@@ -254,5 +266,21 @@ impl SmartReminderWorker {
         }
 
         Ok(sent_count)
+    }
+
+    pub fn should_send_kbm_reminder(kbm_is_closed: bool, wib_hour: u32) -> bool {
+        !kbm_is_closed && wib_hour >= 6 && wib_hour < 21
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SmartReminderWorker;
+
+    #[test]
+    fn kbm_reminder_suppressed_when_kbm_closed() {
+        assert!(!SmartReminderWorker::should_send_kbm_reminder(true, 9));
+        assert!(SmartReminderWorker::should_send_kbm_reminder(false, 9));
+        assert!(!SmartReminderWorker::should_send_kbm_reminder(false, 22));
     }
 }

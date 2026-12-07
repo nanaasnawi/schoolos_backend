@@ -16,6 +16,10 @@ pub struct AcademicContextResponse {
     pub report_date: Option<String>,
     pub start_date: String,
     pub end_date: String,
+    pub kbm_is_closed: bool,
+    pub kbm_closed_semester: Option<i16>,
+    pub kbm_closed_reason: Option<String>,
+    pub kbm_closed_at: Option<String>,
 
     // Atomic School SSOT Metadata
     pub school_id: Option<Uuid>,
@@ -40,4 +44,6 @@ pub struct UpdateAcademicContextRequest {
     pub academic_year_id: Option<Uuid>,
     pub semester: Option<i16>,
     pub report_date: Option<NaiveDate>,
+    pub kbm_is_closed: Option<bool>,
+    pub kbm_closed_reason: Option<String>,
 }

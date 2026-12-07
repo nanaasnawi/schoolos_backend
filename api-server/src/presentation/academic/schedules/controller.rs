@@ -6,10 +6,19 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::presentation::academic::context::controller::{
+    apply_kbm_closure_state, get_active_kbm_closure_state, KbmClosureState,
+};
 use crate::{
     bootstrap::ApplicationContext, error::ApiError, extractors::RequestContext,
     response::ApiResponse,
 };
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct UpdateKbmStatusRequest {
+    pub is_closed: bool,
+    pub reason: Option<String>,
+}
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct CreateScheduleRequest {
@@ -86,6 +95,7 @@ pub fn schedule_routes() -> Router<ApplicationContext> {
     Router::new()
         .route("/", post(create).get(list))
         .route("/today", get(today_schedules))
+        .route("/kbm-status", get(get_kbm_status).put(update_kbm_status))
         .route("/{id}", put(update_schedule).delete(delete_schedule))
 }
 
@@ -242,6 +252,14 @@ async fn list(
             })
             .unwrap_or(false);
 
+    if is_student {
+        if let Ok(Some(closure)) = get_active_kbm_closure_state(&ctx.pool, req_ctx.tenant_id).await {
+            if closure.kbm_is_closed {
+                return Ok(Json(ApiResponse::success(Vec::new(), req_ctx.request_id)));
+            }
+        }
+    }
+
     let mut filter_class_id = query.class_id;
     if is_student && filter_class_id.is_none() {
         let user_id = req_ctx.actor.as_ref().map(|a| a.id).unwrap_or_default();
@@ -349,6 +367,12 @@ async fn today_schedules(
     req_ctx: RequestContext,
     Query(query): Query<ScheduleFilterQuery>,
 ) -> Result<Json<ApiResponse<Vec<TodayScheduleResponse>>>, ApiError> {
+    if let Ok(Some(closure)) = get_active_kbm_closure_state(&ctx.pool, req_ctx.tenant_id).await {
+        if closure.kbm_is_closed {
+            return Ok(Json(ApiResponse::success(Vec::new(), req_ctx.request_id)));
+        }
+    }
+
     let is_admin_or_staff = req_ctx
         .actor
         .as_ref()
@@ -587,4 +611,79 @@ async fn update_schedule(
     })?;
 
     Ok(Json(ApiResponse::success(row, req_ctx.request_id)))
+}
+
+async fn get_kbm_status(
+    State(ctx): State<ApplicationContext>,
+    req_ctx: RequestContext,
+) -> Result<Json<ApiResponse<Option<KbmClosureState>>>, ApiError> {
+    let status = get_active_kbm_closure_state(&ctx.pool, req_ctx.tenant_id)
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                school_core::common::error::ApplicationError::Infrastructure(
+                    school_core::common::error::InfrastructureError::Database(e),
+                ),
+                &req_ctx.request_id,
+            )
+        })?;
+
+    Ok(Json(ApiResponse::success(status, req_ctx.request_id)))
+}
+
+async fn update_kbm_status(
+    State(ctx): State<ApplicationContext>,
+    req_ctx: RequestContext,
+    Json(payload): Json<UpdateKbmStatusRequest>,
+) -> Result<Json<ApiResponse<Option<KbmClosureState>>>, ApiError> {
+    let is_admin_or_staff = req_ctx
+        .actor
+        .as_ref()
+        .map(|a| {
+            a.roles.iter().any(|r| {
+                let n = r.name.to_lowercase();
+                n.contains("admin")
+                    || n.contains("kepala")
+                    || n.contains("operator")
+                    || n.contains("staff")
+                    || n.contains("staf")
+            })
+        })
+        .unwrap_or(false);
+    let has_academic_manage = crate::middleware::require_permission(
+        &req_ctx.actor,
+        school_core::permission::domain::permission_registry::Permission::AcademicManage,
+    )
+    .is_ok();
+
+    if !is_admin_or_staff && !has_academic_manage {
+        return Err(ApiError::new(
+            school_core::common::error::ApplicationError::Forbidden(
+                school_core::common::error_code::ErrorCode::AuthPermissionDenied,
+                "Hanya Kepala Sekolah, Admin, atau Operator yang dapat mengubah status KBM"
+                    .to_string(),
+            ),
+            &req_ctx.request_id,
+        ));
+    }
+
+    let actor_id = req_ctx.actor.as_ref().map(|a| a.id);
+    let updated = apply_kbm_closure_state(
+        &ctx.pool,
+        req_ctx.tenant_id,
+        actor_id,
+        payload.is_closed,
+        payload.reason,
+    )
+    .await
+    .map_err(|e| {
+        ApiError::new(
+            school_core::common::error::ApplicationError::Infrastructure(
+                school_core::common::error::InfrastructureError::Database(e),
+            ),
+            &req_ctx.request_id,
+        )
+    })?;
+
+    Ok(Json(ApiResponse::success(updated, req_ctx.request_id)))
 }

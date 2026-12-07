@@ -2484,7 +2484,7 @@ async fn grade(
     }
 
     let asg_row = sqlx::query(
-        "SELECT tenant_id, class_id, teacher_id, created_by FROM assignments WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL",
+        "SELECT tenant_id, class_id, teacher_id, created_by, COALESCE(max_score, 100) as max_score FROM assignments WHERE id = $1 AND tenant_id = $2 AND deleted_at IS NULL",
     )
     .bind(assignment_id)
     .bind(req_ctx.tenant_id)
@@ -2523,6 +2523,13 @@ async fn grade(
         .as_ref()
         .map(|v| !v.is_empty())
         .unwrap_or(false);
+
+    let asg_max_score: i32 = asg_row.try_get::<i32, _>("max_score").unwrap_or(100).max(1);
+    let effective_score: i32 = if !has_explicit_grades && payload.score > asg_max_score && payload.score <= 100 {
+        ((payload.score as f64 * asg_max_score as f64) / 100.0).round() as i32
+    } else {
+        payload.score
+    };
 
     if let Some(ref answer_grades) = payload.answer_grades {
         for ag in answer_grades {
@@ -2602,7 +2609,7 @@ async fn grade(
         if !essay_items.is_empty() {
             let all_essays_zero = essay_items.iter().all(|(_, _, cur)| *cur == 0);
             if all_essays_zero {
-                let mut remaining = (payload.score - pg_total).max(0);
+                let mut remaining = (effective_score - pg_total).max(0);
                 let total_essay_max: i32 = essay_items.iter().map(|(_, m, _)| *m).sum::<i32>().max(1);
                 let len = essay_items.len();
                 for (i, (qid, max_pts, _)) in essay_items.into_iter().enumerate() {
@@ -2634,7 +2641,7 @@ async fn grade(
     let command = GradeSubmissionCommand {
         tenant_id: req_ctx.tenant_id,
         submission_id,
-        score: payload.score,
+        score: effective_score,
         feedback: payload.feedback.clone(),
         graded_by: grader_id,
     };

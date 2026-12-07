@@ -3,7 +3,9 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use sqlx::Row;
+use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use super::dto::{AcademicContextResponse, UpdateAcademicContextRequest};
@@ -13,6 +15,164 @@ use crate::{
 };
 use school_core::common::error::ApplicationError;
 use school_core::common::error_code::ErrorCode;
+
+const WIB_OFFSET_SECONDS: i32 = 7 * 3600;
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct KbmClosureState {
+    pub academic_year_id: Uuid,
+    pub academic_year_name: String,
+    pub semester: i16,
+    pub semester_label: String,
+    pub kbm_is_closed: bool,
+    pub kbm_closed_semester: Option<i16>,
+    pub kbm_closed_reason: Option<String>,
+    pub kbm_closed_at: Option<DateTime<Utc>>,
+    pub kbm_closed_date_wib: Option<NaiveDate>,
+}
+
+impl KbmClosureState {
+    /// Returns whether regular KBM is closed for `target_date` (WIB).
+    /// When `target_date` is provided and `kbm_closed_date_wib` is known,
+    /// dates strictly before the closure date remain visible as historical KBM records.
+    pub fn is_closed_for_date(&self, target_date: Option<NaiveDate>) -> bool {
+        if !self.kbm_is_closed {
+            return false;
+        }
+        match (target_date, self.kbm_closed_date_wib) {
+            (Some(d), Some(closed_date)) => d >= closed_date,
+            _ => true,
+        }
+    }
+}
+
+pub fn today_wib_date() -> NaiveDate {
+    let wib = FixedOffset::east_opt(WIB_OFFSET_SECONDS).expect("valid WIB offset");
+    Utc::now().with_timezone(&wib).date_naive()
+}
+
+fn to_wib_date(dt: DateTime<Utc>) -> NaiveDate {
+    let wib = FixedOffset::east_opt(WIB_OFFSET_SECONDS).expect("valid WIB offset");
+    dt.with_timezone(&wib).date_naive()
+}
+
+pub async fn get_active_kbm_closure_state(
+    pool: &PgPool,
+    tenant_id: Uuid,
+) -> Result<Option<KbmClosureState>, sqlx::Error> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, name, current_semester, kbm_is_closed, kbm_closed_semester, kbm_closed_reason, kbm_closed_at
+        FROM academic_years
+        WHERE tenant_id = $1 AND deleted_at IS NULL
+        ORDER BY is_active DESC, updated_at DESC, start_date DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(tenant_id)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.map(|r| {
+        let semester: i16 = r.try_get("current_semester").unwrap_or(1);
+        let semester_label = if semester == 2 {
+            "Semester 2 (Genap)".to_string()
+        } else {
+            "Semester 1 (Gasal)".to_string()
+        };
+        let kbm_is_closed: bool = r.try_get("kbm_is_closed").unwrap_or(false);
+        let kbm_closed_at: Option<DateTime<Utc>> = r.try_get("kbm_closed_at").unwrap_or(None);
+        KbmClosureState {
+            academic_year_id: r.get("id"),
+            academic_year_name: r.try_get::<String, _>("name").unwrap_or_default(),
+            semester,
+            semester_label,
+            kbm_is_closed,
+            kbm_closed_semester: r.try_get("kbm_closed_semester").unwrap_or(None),
+            kbm_closed_reason: r.try_get("kbm_closed_reason").unwrap_or(None),
+            kbm_closed_at,
+            kbm_closed_date_wib: kbm_closed_at.map(to_wib_date),
+        }
+    }))
+}
+
+pub async fn apply_kbm_closure_state(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    actor_id: Option<Uuid>,
+    is_closed: bool,
+    reason: Option<String>,
+) -> Result<Option<KbmClosureState>, sqlx::Error> {
+    let cleaned_reason = reason
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty());
+
+    if is_closed {
+        let default_reason = cleaned_reason.unwrap_or_else(|| {
+            "Ujian ASAS — Jadwal KBM reguler ditutup sementara".to_string()
+        });
+        sqlx::query(
+            r#"
+            UPDATE academic_years
+            SET kbm_is_closed = TRUE,
+                kbm_closed_semester = current_semester,
+                kbm_closed_reason = $2,
+                kbm_closed_at = COALESCE(kbm_closed_at, NOW()),
+                kbm_closed_by = COALESCE($3, kbm_closed_by),
+                updated_at = NOW()
+            WHERE tenant_id = $1 AND is_active = true AND deleted_at IS NULL
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(&default_reason)
+        .bind(actor_id)
+        .execute(pool)
+        .await?;
+
+        let today_wib = today_wib_date();
+        sqlx::query(
+            r#"
+            UPDATE learning_sessions ls
+            SET status = 'cancelled',
+                notes = COALESCE(NULLIF(TRIM(ls.notes), ''), $3),
+                updated_at = NOW()
+            WHERE ls.tenant_id = $1
+              AND ls.deleted_at IS NULL
+              AND COALESCE(ls.session_type, 'scheduled') = 'scheduled'
+              AND ls.session_date >= $2
+              AND ls.started_at IS NULL
+              AND COALESCE(NULLIF(TRIM(ls.topic), ''), '') = ''
+              AND ls.status IN ('scheduled', 'active', 'completed')
+              AND NOT EXISTS (
+                  SELECT 1 FROM session_attendances sa WHERE sa.session_id = ls.id
+              )
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(today_wib)
+        .bind(format!("Ditutup otomatis: {}", default_reason))
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            r#"
+            UPDATE academic_years
+            SET kbm_is_closed = FALSE,
+                kbm_closed_reason = $2,
+                kbm_closed_at = NULL,
+                kbm_closed_by = NULL,
+                updated_at = NOW()
+            WHERE tenant_id = $1 AND is_active = true AND deleted_at IS NULL
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(cleaned_reason)
+        .execute(pool)
+        .await?;
+    }
+
+    get_active_kbm_closure_state(pool, tenant_id).await
+}
 
 pub fn academic_context_routes() -> Router<ApplicationContext> {
     Router::new().route(
@@ -28,6 +188,10 @@ struct YearData {
     end_date: chrono::NaiveDate,
     current_semester: i16,
     report_date: Option<chrono::NaiveDate>,
+    kbm_is_closed: bool,
+    kbm_closed_semester: Option<i16>,
+    kbm_closed_reason: Option<String>,
+    kbm_closed_at: Option<DateTime<Utc>>,
 }
 
 fn parse_year_row(row: &sqlx::postgres::PgRow) -> YearData {
@@ -43,6 +207,10 @@ fn parse_year_row(row: &sqlx::postgres::PgRow) -> YearData {
     let report_date: Option<chrono::NaiveDate> = row
         .try_get::<Option<chrono::NaiveDate>, _>("report_date")
         .unwrap_or(None);
+    let kbm_is_closed: bool = row.try_get("kbm_is_closed").unwrap_or(false);
+    let kbm_closed_semester: Option<i16> = row.try_get("kbm_closed_semester").unwrap_or(None);
+    let kbm_closed_reason: Option<String> = row.try_get("kbm_closed_reason").unwrap_or(None);
+    let kbm_closed_at: Option<DateTime<Utc>> = row.try_get("kbm_closed_at").unwrap_or(None);
 
     YearData {
         id: row.get("id"),
@@ -51,6 +219,10 @@ fn parse_year_row(row: &sqlx::postgres::PgRow) -> YearData {
         end_date,
         current_semester,
         report_date,
+        kbm_is_closed,
+        kbm_closed_semester,
+        kbm_closed_reason,
+        kbm_closed_at,
     }
 }
 
@@ -112,7 +284,8 @@ pub async fn get_current_academic_context(
     // 1. Fetch active academic year for tenant
     let year_row = sqlx::query(
         r#"
-        SELECT id, name, start_date, end_date, current_semester, report_date
+        SELECT id, name, start_date, end_date, current_semester, report_date,
+               kbm_is_closed, kbm_closed_semester, kbm_closed_reason, kbm_closed_at
         FROM academic_years
         WHERE tenant_id = $1 AND is_active = true AND deleted_at IS NULL
         ORDER BY updated_at DESC
@@ -135,7 +308,8 @@ pub async fn get_current_academic_context(
             // Fallback to latest non-deleted year
             let fallback = sqlx::query(
                 r#"
-                SELECT id, name, start_date, end_date, current_semester, report_date
+                SELECT id, name, start_date, end_date, current_semester, report_date,
+                       kbm_is_closed, kbm_closed_semester, kbm_closed_reason, kbm_closed_at
                 FROM academic_years
                 WHERE tenant_id = $1 AND deleted_at IS NULL
                 ORDER BY start_date DESC
@@ -170,7 +344,8 @@ pub async fn get_current_academic_context(
                     r#"
                     INSERT INTO academic_years (id, tenant_id, name, start_date, end_date, is_active, current_semester, report_date, created_at, updated_at)
                     VALUES ($1, $2, '2026/2027', '2026-07-01', '2027-06-30', true, 1, '2026-12-19', NOW(), NOW())
-                    RETURNING id, name, start_date, end_date, current_semester, report_date
+                    RETURNING id, name, start_date, end_date, current_semester, report_date,
+                              kbm_is_closed, kbm_closed_semester, kbm_closed_reason, kbm_closed_at
                     "#,
                 )
                 .bind(new_id)
@@ -243,6 +418,10 @@ pub async fn get_current_academic_context(
         report_date: report_date_str,
         start_date: year.start_date.format("%Y-%m-%d").to_string(),
         end_date: year.end_date.format("%Y-%m-%d").to_string(),
+        kbm_is_closed: year.kbm_is_closed,
+        kbm_closed_semester: year.kbm_closed_semester,
+        kbm_closed_reason: year.kbm_closed_reason,
+        kbm_closed_at: year.kbm_closed_at.map(|dt| dt.to_rfc3339()),
 
         school_id: parsed_school.as_ref().map(|s| s.id),
         school_name: default_school_name,
@@ -324,17 +503,28 @@ pub async fn update_current_academic_context(
     // 2. If updating current semester (1 or 2)
     if let Some(sem) = payload.semester {
         let valid_sem = if sem == 2 { 2 } else { 1 };
-        sqlx::query("UPDATE academic_years SET current_semester = $1, updated_at = NOW() WHERE tenant_id = $2 AND is_active = true")
-            .bind(valid_sem)
-            .bind(req_ctx.tenant_id)
-            .execute(&ctx.pool)
-            .await
-            .map_err(|e| {
-                ApiError::new(
-                    ApplicationError::Infrastructure(school_core::common::error::InfrastructureError::Database(e)),
-                    &req_ctx.request_id,
-                )
-            })?;
+        sqlx::query(
+            r#"
+            UPDATE academic_years
+            SET current_semester = $1,
+                kbm_is_closed = CASE
+                    WHEN kbm_closed_semester IS DISTINCT FROM $1 THEN FALSE
+                    ELSE kbm_is_closed
+                END,
+                updated_at = NOW()
+            WHERE tenant_id = $2 AND is_active = true
+            "#,
+        )
+        .bind(valid_sem)
+        .bind(req_ctx.tenant_id)
+        .execute(&ctx.pool)
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                ApplicationError::Infrastructure(school_core::common::error::InfrastructureError::Database(e)),
+                &req_ctx.request_id,
+            )
+        })?;
     }
 
     // 3. If updating report date
@@ -350,6 +540,25 @@ pub async fn update_current_academic_context(
                     &req_ctx.request_id,
                 )
             })?;
+    }
+
+    // 4. If toggling KBM closure state
+    if let Some(is_closed) = payload.kbm_is_closed {
+        let actor_id = req_ctx.actor.as_ref().map(|a| a.id);
+        apply_kbm_closure_state(
+            &ctx.pool,
+            req_ctx.tenant_id,
+            actor_id,
+            is_closed,
+            payload.kbm_closed_reason.clone(),
+        )
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                ApplicationError::Infrastructure(school_core::common::error::InfrastructureError::Database(e)),
+                &req_ctx.request_id,
+            )
+        })?;
     }
 
     // Return the updated context

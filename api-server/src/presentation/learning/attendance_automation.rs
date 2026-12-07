@@ -99,6 +99,20 @@ pub async fn record_online_material_presence(
     let session_id = if let Some(sid) = existing_session_id {
         sid
     } else {
+        // Jika jadwal KBM reguler ditutup (masa ASAS / akhir semester), jangan membuat sesi KBM baru dari membaca materi.
+        let kbm_closed_today = crate::presentation::academic::context::controller::get_active_kbm_closure_state(
+            pool,
+            tenant_id,
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|c| c.is_closed_for_date(Some(crate::presentation::academic::context::controller::today_wib_date())))
+        .unwrap_or(false);
+        if kbm_closed_today {
+            return Ok(false);
+        }
+
         // Cek apakah hari ini ada jadwal mingguan di class_schedules untuk rombel dan mapel ini
         let schedule_row = sqlx::query(
             r#"
@@ -233,6 +247,15 @@ pub async fn process_auto_alpa_for_expired_sessions(
         WHERE ls.tenant_id = $1
           AND ls.deleted_at IS NULL
           AND ls.status NOT IN ('cancelled', 'draft')
+          AND NOT EXISTS (
+              SELECT 1
+              FROM academic_years ay
+              WHERE ay.tenant_id = ls.tenant_id
+                AND ay.is_active = TRUE
+                AND ay.deleted_at IS NULL
+                AND ay.kbm_is_closed = TRUE
+                AND ls.session_date >= COALESCE((ay.kbm_closed_at AT TIME ZONE 'Asia/Jakarta')::date, ls.session_date)
+          )
           AND (
               -- Sesi telah lewat lebih dari 24 jam dari jadwal tanggal/jam pelaksanaan
               ls.session_date < (NOW() AT TIME ZONE 'Asia/Jakarta')::date - INTERVAL '1 day'

@@ -15,7 +15,7 @@ pub async fn ensure_grade_sync_schema(_pool: &PgPool) {
 pub fn normalize_assessment_category(raw: Option<&str>, title_hint: Option<&str>) -> String {
     if let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) {
         let up = val.to_uppercase();
-        if up == "SAS" || up == "PAS" || up == "UAS" || up == "SUMMATIVE_SEMESTER" {
+        if up == "SAS" || up == "PAS" || up == "UAS" || up == "ASAS" || up == "SUMMATIVE_SEMESTER" {
             return "SAS".to_string();
         }
         if up == "ATS" || up == "UTS" || up == "PTS" || up == "EXAM_MID" {
@@ -38,6 +38,7 @@ pub fn normalize_assessment_category(raw: Option<&str>, title_hint: Option<&str>
     if let Some(title) = title_hint {
         let up = title.to_uppercase();
         let has_sas = up.contains("SAS")
+            || up.contains("ASAS")
             || up.contains("PAS")
             || up.contains("SUMATIF AKHIR")
             || up.contains("PENILAIAN AKHIR")
@@ -93,6 +94,130 @@ pub fn merge_auto_formative_notes(existing: Option<&str>, auto_summary: Option<S
         (None, true) => None,
         (None, false) => Some(custom_lines.join("\n")),
     }
+}
+
+pub fn normalize_subject_match_text(input: &str) -> String {
+    let replaced = input.to_lowercase().replace('&', " dan ");
+    let cleaned: String = replaced
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    match collapsed.as_str() {
+        "pai" => "pendidikan agama islam dan budi pekerti".to_string(),
+        "ppkn" | "pkn" => "pendidikan pancasila dan kewarganegaraan".to_string(),
+        "pjok" | "penjas" | "penjaskes" => "pendidikan jasmani olahraga dan kesehatan".to_string(),
+        "mtk" => "matematika".to_string(),
+        "b indo" | "bindo" => "bahasa indonesia".to_string(),
+        "b ing" | "b inggris" | "bing" => "bahasa inggris".to_string(),
+        "ipa" => "ilmu pengetahuan alam".to_string(),
+        "ips" => "ilmu pengetahuan sosial".to_string(),
+        _ => collapsed,
+    }
+}
+
+pub fn subject_matches_hint(
+    subject_name: &str,
+    subject_code: &str,
+    description: Option<&str>,
+    title: Option<&str>,
+) -> bool {
+    let norm_sub = normalize_subject_match_text(subject_name);
+    let norm_code = normalize_subject_match_text(subject_code);
+    if norm_sub.is_empty() {
+        return false;
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(desc) = description {
+        let first_part = desc.split('•').next().map(str::trim).unwrap_or("");
+        if !first_part.is_empty() && !first_part.eq_ignore_ascii_case("Umum") {
+            candidates.push(normalize_subject_match_text(first_part));
+        }
+        let full_desc = normalize_subject_match_text(desc);
+        if !full_desc.is_empty() {
+            candidates.push(full_desc);
+        }
+    }
+    if let Some(t) = title {
+        let norm_t = normalize_subject_match_text(t);
+        if !norm_t.is_empty() {
+            candidates.push(norm_t);
+        }
+    }
+
+    candidates.into_iter().any(|cand| {
+        cand == norm_sub
+            || (!norm_code.is_empty() && norm_code.len() >= 2 && cand == norm_code)
+            || cand.contains(&norm_sub)
+            || (cand.len() >= 4 && norm_sub.contains(&cand))
+    })
+}
+
+pub fn normalize_raw_score_pct(raw_score: i32, max_score: i32, feedback: Option<&str>) -> f64 {
+    let is_auto_pct = feedback
+        .map(|f| f.contains("Penilaian otomatis Misi Game Interaktif"))
+        .unwrap_or(false);
+    if max_score <= 0 || is_auto_pct || (raw_score > max_score && raw_score <= 100) {
+        (raw_score as f64).clamp(0.0, 100.0)
+    } else {
+        ((raw_score as f64) * 100.0 / (max_score as f64)).clamp(0.0, 100.0)
+    }
+}
+
+/// Fills empty Sumatif Lingkup Materi slots (M1..M3) with chronologically ordered
+/// graded formative assignment/quiz scores so regular Tugas scores immediately show in Buku Nilai.
+/// Explicit `SUMMATIVE_M1..M3` and manual teacher entries keep priority.
+pub fn map_formative_scores_into_empty_slots(
+    m1: &mut Option<f64>,
+    m2: &mut Option<f64>,
+    m3: &mut Option<f64>,
+    formatif_scores: &[f64],
+) -> [bool; 3] {
+    let mut auto_filled = [false; 3];
+    if formatif_scores.is_empty() {
+        return auto_filled;
+    }
+
+    let mut empty_indices: Vec<usize> = Vec::new();
+    if m1.is_none() {
+        empty_indices.push(0);
+    }
+    if m2.is_none() {
+        empty_indices.push(1);
+    }
+    if m3.is_none() {
+        empty_indices.push(2);
+    }
+    if empty_indices.is_empty() {
+        return auto_filled;
+    }
+
+    let slot_count = empty_indices.len();
+    for (idx, &slot_idx) in empty_indices.iter().enumerate() {
+        let score_val = if formatif_scores.len() <= slot_count {
+            formatif_scores.get(idx).copied()
+        } else if idx + 1 < slot_count {
+            Some(formatif_scores[idx])
+        } else {
+            let tail = &formatif_scores[idx..];
+            let avg = tail.iter().sum::<f64>() / tail.len() as f64;
+            Some((avg * 10.0).round() / 10.0)
+        };
+
+        if let Some(val) = score_val {
+            let rounded = (val * 10.0).round() / 10.0;
+            match slot_idx {
+                0 => *m1 = Some(rounded),
+                1 => *m2 = Some(rounded),
+                2 => *m3 = Some(rounded),
+                _ => {}
+            }
+            auto_filled[slot_idx] = true;
+        }
+    }
+
+    auto_filled
 }
 
 #[derive(Debug, Clone)]
@@ -266,6 +391,9 @@ async fn resolve_canonical_subject(
     tenant_id: Uuid,
     hint_subject_id: Option<Uuid>,
     description_hint: Option<&str>,
+    title_hint: Option<&str>,
+    hint_teacher_id: Option<Uuid>,
+    hint_class_id: Option<Uuid>,
 ) -> Option<(Uuid, String, String)> {
     if let Some(sid) = hint_subject_id {
         if let Ok(Some(row)) = sqlx::query(
@@ -280,25 +408,62 @@ async fn resolve_canonical_subject(
         }
     }
 
-    if let Some(desc) = description_hint {
-        let first_part = desc.split('•').next().map(str::trim).unwrap_or("");
-        if !first_part.is_empty() && !first_part.eq_ignore_ascii_case("Umum") {
-            if let Ok(Some(row)) = sqlx::query(
-                r#"
-                SELECT id, COALESCE(NULLIF(TRIM(code), ''), id::text) AS code, name
-                FROM subjects
-                WHERE tenant_id = $1
-                  AND (name ILIKE $2 OR code ILIKE $2 OR name ILIKE '%' || $2 || '%')
-                ORDER BY (LOWER(name) = LOWER($2)) DESC
-                LIMIT 1
-                "#,
-            )
-            .bind(tenant_id)
-            .bind(first_part)
-            .fetch_optional(pool)
-            .await
-            {
-                return Some((row.get("id"), row.get("code"), row.get("name")));
+    let subjects = sqlx::query(
+        "SELECT id, COALESCE(NULLIF(TRIM(code), ''), id::text) AS code, name FROM subjects WHERE tenant_id = $1",
+    )
+    .bind(tenant_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let first_part = description_hint
+        .and_then(|d| d.split('•').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Umum"))
+        .map(normalize_subject_match_text)
+        .unwrap_or_default();
+
+    if !first_part.is_empty() {
+        if let Some(exact) = subjects.iter().find(|r| {
+            let name: String = r.get("name");
+            let code: String = r.get("code");
+            normalize_subject_match_text(&name) == first_part
+                || normalize_subject_match_text(&code) == first_part
+        }) {
+            return Some((exact.get("id"), exact.get("code"), exact.get("name")));
+        }
+    }
+
+    if let Some(matched) = subjects.iter().find(|r| {
+        let name: String = r.get("name");
+        let code: String = r.get("code");
+        subject_matches_hint(&name, &code, description_hint, title_hint)
+    }) {
+        return Some((matched.get("id"), matched.get("code"), matched.get("name")));
+    }
+
+    if let Some(tid) = hint_teacher_id {
+        let sched_subject_ids: Vec<Uuid> = sqlx::query_scalar(
+            r#"
+            SELECT DISTINCT cs.subject_id
+            FROM class_schedules cs
+            WHERE cs.tenant_id = $1
+              AND cs.teacher_id = $2
+              AND ($3::uuid IS NULL OR cs.class_id = $3)
+              AND cs.deleted_at IS NULL
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(tid)
+        .bind(hint_class_id)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+
+        if sched_subject_ids.len() == 1 {
+            let sid = sched_subject_ids[0];
+            if let Some(found) = subjects.iter().find(|r| r.get::<Uuid, _>("id") == sid) {
+                return Some((found.get("id"), found.get("code"), found.get("name")));
             }
         }
     }
@@ -428,75 +593,114 @@ pub async fn recompute_student_subject_gradebook(
     .ok()
     .flatten();
 
-    // 1. Collect all graded assignments for this student & subject
+    // 1. Collect all graded assignments for this student & subject (ordered chronologically)
     let asg_rows = sqlx::query(
         r#"
-        SELECT DISTINCT ON (a.id)
-            a.id AS item_id,
-            a.title,
-            a.description,
-            a.subject_id,
-            COALESCE(NULLIF(TRIM(a.assessment_category), ''), 'FORMATIVE') AS assessment_category,
-            sub.score,
-            GREATEST(COALESCE(a.max_score, 100), 1) AS max_score,
-            sub.feedback,
-            sub.graded_at,
-            sub.updated_at
-        FROM assignment_submissions sub
-        JOIN assignments a ON a.id = sub.assignment_id
-        WHERE a.tenant_id = $1
-          AND a.deleted_at IS NULL
-          AND (sub.student_id = $2 OR ($3::uuid IS NOT NULL AND sub.student_id = $3))
-          AND (sub.status ILIKE 'graded' OR sub.score IS NOT NULL)
-          AND (
-              a.subject_id = $4
-              OR (a.subject_id IS NULL AND split_part(COALESCE(a.description, ''), '•', 1) ILIKE '%' || $5 || '%')
-          )
-        ORDER BY a.id, sub.graded_at DESC NULLS LAST, sub.updated_at DESC NULLS LAST
+        SELECT * FROM (
+            SELECT DISTINCT ON (a.id)
+                a.id AS item_id,
+                a.title,
+                a.description,
+                a.subject_id,
+                (
+                    a.subject_id IS NULL
+                    AND a.teacher_id IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1 FROM class_schedules cs
+                        WHERE cs.tenant_id = $1
+                          AND cs.teacher_id = a.teacher_id
+                          AND cs.class_id = $5
+                          AND cs.subject_id = $4
+                          AND cs.deleted_at IS NULL
+                    )
+                    AND (
+                        SELECT COUNT(DISTINCT cs2.subject_id)
+                        FROM class_schedules cs2
+                        WHERE cs2.tenant_id = $1
+                          AND cs2.teacher_id = a.teacher_id
+                          AND cs2.class_id = $5
+                          AND cs2.deleted_at IS NULL
+                    ) = 1
+                ) AS matched_by_teacher,
+                COALESCE(NULLIF(TRIM(a.assessment_category), ''), 'FORMATIVE') AS assessment_category,
+                sub.score,
+                GREATEST(COALESCE(a.max_score, 100), 1) AS max_score,
+                sub.feedback,
+                COALESCE(a.created_at, sub.graded_at, sub.updated_at) AS item_created_at
+            FROM assignment_submissions sub
+            JOIN assignments a ON a.id = sub.assignment_id
+            WHERE a.tenant_id = $1
+              AND a.deleted_at IS NULL
+              AND (sub.student_id = $2 OR ($3::uuid IS NOT NULL AND sub.student_id = $3))
+              AND (sub.status ILIKE 'graded' OR sub.score IS NOT NULL)
+              AND (a.subject_id = $4 OR a.subject_id IS NULL)
+            ORDER BY a.id, sub.graded_at DESC NULLS LAST, sub.updated_at DESC NULLS LAST
+        ) latest_asg
+        ORDER BY item_created_at ASC, title ASC
         "#,
     )
     .bind(tenant_id)
     .bind(student_id)
     .bind(student_user_id)
     .bind(subject_id)
-    .bind(subject_name)
+    .bind(class_id)
     .fetch_all(pool)
     .await
     .unwrap_or_default();
 
-    // 2. Collect all graded quizzes/CBT for this student & subject
+    // 2. Collect all graded quizzes/CBT for this student & subject (ordered chronologically)
     let quiz_rows = sqlx::query(
         r#"
-        SELECT DISTINCT ON (q.id)
-            q.id AS item_id,
-            q.title,
-            q.description,
-            q.subject_id,
-            COALESCE(NULLIF(TRIM(q.assessment_category), ''), 'FORMATIVE') AS assessment_category,
-            qa.score,
-            qa.total_points,
-            q.max_score,
-            qa.updated_at
-        FROM quiz_attempts qa
-        JOIN quizzes q ON q.id = qa.quiz_id
-        WHERE qa.tenant_id = $1
-          AND q.tenant_id = $1
-          AND q.deleted_at IS NULL
-          AND (qa.student_id = $2 OR ($3::uuid IS NOT NULL AND qa.student_id = $3))
-          AND qa.status ILIKE 'graded'
-          AND qa.score IS NOT NULL
-          AND (
-              q.subject_id = $4
-              OR (q.subject_id IS NULL AND split_part(COALESCE(q.description, ''), '•', 1) ILIKE '%' || $5 || '%')
-          )
-        ORDER BY q.id, qa.updated_at DESC NULLS LAST
+        SELECT * FROM (
+            SELECT DISTINCT ON (q.id)
+                q.id AS item_id,
+                q.title,
+                q.description,
+                q.subject_id,
+                (
+                    q.subject_id IS NULL
+                    AND q.teacher_id IS NOT NULL
+                    AND EXISTS (
+                        SELECT 1 FROM class_schedules cs
+                        WHERE cs.tenant_id = $1
+                          AND cs.teacher_id = q.teacher_id
+                          AND cs.class_id = $5
+                          AND cs.subject_id = $4
+                          AND cs.deleted_at IS NULL
+                    )
+                    AND (
+                        SELECT COUNT(DISTINCT cs2.subject_id)
+                        FROM class_schedules cs2
+                        WHERE cs2.tenant_id = $1
+                          AND cs2.teacher_id = q.teacher_id
+                          AND cs2.class_id = $5
+                          AND cs2.deleted_at IS NULL
+                    ) = 1
+                ) AS matched_by_teacher,
+                COALESCE(NULLIF(TRIM(q.assessment_category), ''), 'FORMATIVE') AS assessment_category,
+                qa.score,
+                qa.total_points,
+                q.max_score,
+                COALESCE(q.created_at, qa.updated_at) AS item_created_at
+            FROM quiz_attempts qa
+            JOIN quizzes q ON q.id = qa.quiz_id
+            WHERE qa.tenant_id = $1
+              AND q.tenant_id = $1
+              AND q.deleted_at IS NULL
+              AND (qa.student_id = $2 OR ($3::uuid IS NOT NULL AND qa.student_id = $3))
+              AND LOWER(TRIM(COALESCE(qa.status, ''))) IN ('graded', 'auto_graded', 'reviewed')
+              AND qa.score IS NOT NULL
+              AND (q.subject_id = $4 OR q.subject_id IS NULL)
+            ORDER BY q.id, qa.updated_at DESC NULLS LAST
+        ) latest_quiz
+        ORDER BY item_created_at ASC, title ASC
         "#,
     )
     .bind(tenant_id)
     .bind(student_id)
     .bind(student_user_id)
     .bind(subject_id)
-    .bind(subject_name)
+    .bind(class_id)
     .fetch_all(pool)
     .await
     .unwrap_or_default();
@@ -511,13 +715,23 @@ pub async fn recompute_student_subject_gradebook(
     let mut sas_scores: Vec<f64> = Vec::new();
 
     for r in &asg_rows {
+        let row_sub_id: Option<Uuid> = r.try_get("subject_id").ok().flatten();
+        let matched_by_teacher: bool = r.try_get("matched_by_teacher").unwrap_or(false);
+        let title: String = r.get("title");
+        let desc: Option<String> = r.try_get("description").ok().flatten();
+        if row_sub_id.is_none()
+            && !matched_by_teacher
+            && !subject_matches_hint(subject_name, subject_code, desc.as_deref(), Some(&title))
+        {
+            continue;
+        }
         let raw_score: Option<i32> = r.try_get("score").ok().flatten();
         let Some(sc) = raw_score else { continue };
         let max_sc: i32 = r.try_get("max_score").unwrap_or(100).max(1);
-        let title: String = r.get("title");
+        let feedback: Option<String> = r.try_get("feedback").ok().flatten();
         let raw_cat: String = r.get("assessment_category");
         let cat = normalize_assessment_category(Some(&raw_cat), Some(&title));
-        let pct = ((sc as f64) * 100.0 / (max_sc as f64)).clamp(0.0, 100.0);
+        let pct = normalize_raw_score_pct(sc, max_sc, feedback.as_deref());
         match cat.as_str() {
             "SUMMATIVE_M1" => m1_scores.push(pct),
             "SUMMATIVE_M2" => m2_scores.push(pct),
@@ -532,6 +746,16 @@ pub async fn recompute_student_subject_gradebook(
     }
 
     for r in &quiz_rows {
+        let row_sub_id: Option<Uuid> = r.try_get("subject_id").ok().flatten();
+        let matched_by_teacher: bool = r.try_get("matched_by_teacher").unwrap_or(false);
+        let title: String = r.get("title");
+        let desc: Option<String> = r.try_get("description").ok().flatten();
+        if row_sub_id.is_none()
+            && !matched_by_teacher
+            && !subject_matches_hint(subject_name, subject_code, desc.as_deref(), Some(&title))
+        {
+            continue;
+        }
         let raw_score: Option<i32> = r.try_get("score").ok().flatten();
         let Some(sc) = raw_score else { continue };
         let total_pts: i32 = r.try_get::<Option<i32>, _>("total_points").ok().flatten().unwrap_or(0);
@@ -543,10 +767,9 @@ pub async fn recompute_student_subject_gradebook(
         } else {
             100
         };
-        let title: String = r.get("title");
         let raw_cat: String = r.get("assessment_category");
         let cat = normalize_assessment_category(Some(&raw_cat), Some(&title));
-        let pct = ((sc as f64) * 100.0 / (eff_max as f64)).clamp(0.0, 100.0);
+        let pct = normalize_raw_score_pct(sc, eff_max, None);
         match cat.as_str() {
             "SUMMATIVE_M1" => m1_scores.push(pct),
             "SUMMATIVE_M2" => m2_scores.push(pct),
@@ -618,15 +841,16 @@ pub async fn recompute_student_subject_gradebook(
 
     for er in &existing_entries {
         let cname: String = er.get("component_name");
+        let stype: String = er.try_get("source_type").unwrap_or_default();
         let raw: Option<f64> = er.try_get("raw_score").ok().flatten();
         let Some(v) = raw.filter(|x| *x > 0.0) else { continue };
-        if cname == "Sumatif M1" {
+        if cname == "Sumatif M1" && stype != "auto_formative" {
             manual_m1 = Some(v);
-        } else if cname == "Sumatif M2" {
+        } else if cname == "Sumatif M2" && stype != "auto_formative" {
             manual_m2 = Some(v);
-        } else if cname == "Sumatif M3" {
+        } else if cname == "Sumatif M3" && stype != "auto_formative" {
             manual_m3 = Some(v);
-        } else if cname == "Sumatif M4" {
+        } else if cname == "Sumatif M4" && stype != "auto_formative" {
             manual_m4 = Some(v);
         } else if cname.starts_with("ATS") && manual_ats.is_none() {
             manual_ats = Some(v);
@@ -635,22 +859,34 @@ pub async fn recompute_student_subject_gradebook(
         }
     }
 
-    let m1 = avg_of(&m1_scores).or(manual_m1);
-    let m2 = avg_of(&m2_scores).or(manual_m2);
-    let m3 = avg_of(&m3_scores).or(manual_m3);
+    let mut m1 = avg_of(&m1_scores).or(manual_m1);
+    let mut m2 = avg_of(&m2_scores).or(manual_m2);
+    let mut m3 = avg_of(&m3_scores).or(manual_m3);
     let m4 = manual_m4;
+    let auto_filled = map_formative_scores_into_empty_slots(&mut m1, &mut m2, &mut m3, &formatif_scores);
     let ats_val = avg_of(&ats_scores).or(manual_ats);
     let sas_val = avg_of(&sas_scores).or(manual_sas);
     let formatif_avg = avg_of(&formatif_scores);
 
-    let mut sumatif_list: Vec<(String, f64)> = Vec::new();
-    if let Some(v) = m1 { sumatif_list.push(("Sumatif M1".to_string(), v)); }
-    if let Some(v) = m2 { sumatif_list.push(("Sumatif M2".to_string(), v)); }
-    if let Some(v) = m3 { sumatif_list.push(("Sumatif M3".to_string(), v)); }
-    if let Some(v) = m4 { sumatif_list.push(("Sumatif M4".to_string(), v)); }
+    let mut sumatif_list: Vec<(String, String, f64)> = Vec::new();
+    if let Some(v) = m1 {
+        let src = if auto_filled[0] { "auto_formative" } else { "summative_module" };
+        sumatif_list.push(("Sumatif M1".to_string(), src.to_string(), v));
+    }
+    if let Some(v) = m2 {
+        let src = if auto_filled[1] { "auto_formative" } else { "summative_module" };
+        sumatif_list.push(("Sumatif M2".to_string(), src.to_string(), v));
+    }
+    if let Some(v) = m3 {
+        let src = if auto_filled[2] { "auto_formative" } else { "summative_module" };
+        sumatif_list.push(("Sumatif M3".to_string(), src.to_string(), v));
+    }
+    if let Some(v) = m4 {
+        sumatif_list.push(("Sumatif M4".to_string(), "summative_module".to_string(), v));
+    }
 
     let avg_sumatif = if !sumatif_list.is_empty() {
-        Some((sumatif_list.iter().map(|(_, s)| *s).sum::<f64>() / sumatif_list.len() as f64 * 100.0).round() / 100.0)
+        Some((sumatif_list.iter().map(|(_, _, s)| *s).sum::<f64>() / sumatif_list.len() as f64 * 100.0).round() / 100.0)
     } else {
         None
     };
@@ -662,8 +898,8 @@ pub async fn recompute_student_subject_gradebook(
             let w_ats = 20.0;
             let w_sas = 20.0;
             let per_m_w = w_m / sumatif_list.len() as f64;
-            for (name, sc) in &sumatif_list {
-                components.push((name.clone(), "summative_module".to_string(), *sc, *sc * (per_m_w / 100.0), per_m_w));
+            for (name, src, sc) in &sumatif_list {
+                components.push((name.clone(), src.clone(), *sc, *sc * (per_m_w / 100.0), per_m_w));
             }
             components.push(("ATS (Tengah Semester)".to_string(), "exam_mid".to_string(), ats, ats * (w_ats / 100.0), w_ats));
             components.push(("SAS (Akhir Semester)".to_string(), "exam_final".to_string(), sas, sas * (w_sas / 100.0), w_sas));
@@ -673,8 +909,8 @@ pub async fn recompute_student_subject_gradebook(
             let w_m = 60.0;
             let w_ats = 40.0;
             let per_m_w = w_m / sumatif_list.len() as f64;
-            for (name, sc) in &sumatif_list {
-                components.push((name.clone(), "summative_module".to_string(), *sc, *sc * (per_m_w / 100.0), per_m_w));
+            for (name, src, sc) in &sumatif_list {
+                components.push((name.clone(), src.clone(), *sc, *sc * (per_m_w / 100.0), per_m_w));
             }
             components.push(("ATS (Tengah Semester)".to_string(), "exam_mid".to_string(), ats, ats * (w_ats / 100.0), w_ats));
             Some((avg_m * w_m + ats * w_ats) / 100.0)
@@ -683,16 +919,16 @@ pub async fn recompute_student_subject_gradebook(
             let w_m = 60.0;
             let w_sas = 40.0;
             let per_m_w = w_m / sumatif_list.len() as f64;
-            for (name, sc) in &sumatif_list {
-                components.push((name.clone(), "summative_module".to_string(), *sc, *sc * (per_m_w / 100.0), per_m_w));
+            for (name, src, sc) in &sumatif_list {
+                components.push((name.clone(), src.clone(), *sc, *sc * (per_m_w / 100.0), per_m_w));
             }
             components.push(("SAS (Akhir Semester)".to_string(), "exam_final".to_string(), sas, sas * (w_sas / 100.0), w_sas));
             Some((avg_m * w_m + sas * w_sas) / 100.0)
         }
         (Some(avg_m), None, None) => {
             let per_m_w = 100.0 / sumatif_list.len() as f64;
-            for (name, sc) in &sumatif_list {
-                components.push((name.clone(), "summative_module".to_string(), *sc, *sc * (per_m_w / 100.0), per_m_w));
+            for (name, src, sc) in &sumatif_list {
+                components.push((name.clone(), src.clone(), *sc, *sc * (per_m_w / 100.0), per_m_w));
             }
             Some(avg_m)
         }
@@ -739,18 +975,18 @@ pub async fn recompute_student_subject_gradebook(
     };
 
     let (highest_desc, lowest_desc) = if !sumatif_list.is_empty() {
-        let max_elem = sumatif_list.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
-        let min_elem = sumatif_list.iter().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
-        let h = if max_elem.1 >= 85.0 {
+        let max_elem = sumatif_list.iter().max_by(|a, b| a.2.total_cmp(&b.2)).unwrap();
+        let min_elem = sumatif_list.iter().min_by(|a, b| a.2.total_cmp(&b.2)).unwrap();
+        let h = if max_elem.2 >= 85.0 {
             format!("Menunjukkan penguasaan yang sangat baik dalam mencapai capaian pembelajaran {} ({}).", subject_name, max_elem.0)
-        } else if max_elem.1 >= 75.0 {
+        } else if max_elem.2 >= 75.0 {
             format!("Menunjukkan penguasaan yang baik dalam mencapai capaian pembelajaran {} ({}).", subject_name, max_elem.0)
         } else {
             format!("Mencapai penguasaan cukup dalam {} ({}).", subject_name, max_elem.0)
         };
-        let l = if min_elem.1 < kktp {
+        let l = if min_elem.2 < kktp {
             format!("Perlu bimbingan dan pendampingan intensif dalam meningkatkan kompetensi {} ({}).", subject_name, min_elem.0)
-        } else if min_elem.1 < 80.0 {
+        } else if min_elem.2 < 80.0 {
             format!("Perlu penguatan dan latihan berkala untuk memperdalam pemahaman {} ({}).", subject_name, min_elem.0)
         } else {
             format!("Menunjukkan konsistensi penguasaan kompetensi yang merata pada mata pelajaran {}.", subject_name)
@@ -901,6 +1137,16 @@ pub async fn sync_assignment_submission_to_gradebook(
     tenant_id: Uuid,
     submission_id: Uuid,
 ) {
+    let _ = sync_assignment_submission_to_gradebook_scoped(pool, tenant_id, submission_id, None, None).await;
+}
+
+pub async fn sync_assignment_submission_to_gradebook_scoped(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    submission_id: Uuid,
+    filter_class_id: Option<Uuid>,
+    filter_subject_id: Option<Uuid>,
+) -> bool {
     ensure_grade_sync_schema(pool).await;
 
     let row = sqlx::query(
@@ -913,6 +1159,7 @@ pub async fn sync_assignment_submission_to_gradebook(
                a.description,
                a.class_id,
                a.subject_id,
+               a.teacher_id,
                GREATEST(COALESCE(a.max_score, 100), 1) AS max_score,
                a.assignment_type,
                COALESCE(NULLIF(TRIM(a.assessment_category), ''), 'FORMATIVE') AS assessment_category
@@ -929,13 +1176,14 @@ pub async fn sync_assignment_submission_to_gradebook(
     .ok()
     .flatten();
 
-    let Some(r) = row else { return };
+    let Some(r) = row else { return false };
     let raw_score_opt: Option<i32> = r.try_get("score").ok().flatten();
-    let Some(raw_score) = raw_score_opt else { return };
+    let Some(raw_score) = raw_score_opt else { return false };
 
     let raw_student_id: Uuid = r.get("student_id");
     let hint_class_id: Option<Uuid> = r.try_get("class_id").ok().flatten();
     let hint_subject_id: Option<Uuid> = r.try_get("subject_id").ok().flatten();
+    let hint_teacher_id: Option<Uuid> = r.try_get("teacher_id").ok().flatten();
     let desc: Option<String> = r.try_get("description").ok().flatten();
     let title: String = r.get("title");
     let assignment_id: Uuid = r.get("assignment_id");
@@ -947,16 +1195,35 @@ pub async fn sync_assignment_submission_to_gradebook(
     let Some((student_id, class_id)) =
         resolve_canonical_student_and_class(pool, tenant_id, raw_student_id, hint_class_id).await
     else {
-        return;
+        return false;
     };
-    let Some((subject_id, subject_code, subject_name)) =
-        resolve_canonical_subject(pool, tenant_id, hint_subject_id, desc.as_deref()).await
+    if let Some(fcid) = filter_class_id {
+        if class_id != fcid {
+            return false;
+        }
+    }
+
+    let Some((subject_id, subject_code, subject_name)) = resolve_canonical_subject(
+        pool,
+        tenant_id,
+        hint_subject_id,
+        desc.as_deref(),
+        Some(&title),
+        hint_teacher_id,
+        Some(class_id),
+    )
+    .await
     else {
-        return;
+        return false;
     };
+    if let Some(fsid) = filter_subject_id {
+        if subject_id != fsid {
+            return false;
+        }
+    }
 
     let category = normalize_assessment_category(Some(&raw_cat), Some(&title));
-    let scaled_score = ((raw_score as f64) * 100.0 / (max_score as f64)).clamp(0.0, 100.0);
+    let scaled_score = normalize_raw_score_pct(raw_score, max_score, feedback.as_deref());
     let method = if asg_type.eq_ignore_ascii_case("HOMEWORK") {
         "PORTFOLIO"
     } else {
@@ -994,7 +1261,10 @@ pub async fn sync_assignment_submission_to_gradebook(
     .await
     {
         tracing::warn!("sync_assignment_submission_to_gradebook recompute error: {e}");
+        return false;
     }
+
+    true
 }
 
 /// Syncs a graded CBT / quiz attempt to `pedagogical_assessments`, `gradebooks`, and `gradebook_snapshots`.
@@ -1003,6 +1273,16 @@ pub async fn sync_quiz_attempt_to_gradebook(
     tenant_id: Uuid,
     attempt_id: Uuid,
 ) {
+    let _ = sync_quiz_attempt_to_gradebook_scoped(pool, tenant_id, attempt_id, None, None).await;
+}
+
+pub async fn sync_quiz_attempt_to_gradebook_scoped(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    attempt_id: Uuid,
+    filter_class_id: Option<Uuid>,
+    filter_subject_id: Option<Uuid>,
+) -> bool {
     ensure_grade_sync_schema(pool).await;
 
     let row = sqlx::query(
@@ -1015,6 +1295,7 @@ pub async fn sync_quiz_attempt_to_gradebook(
                q.description,
                q.class_id,
                q.subject_id,
+               q.teacher_id,
                q.max_score,
                COALESCE(NULLIF(TRIM(q.assessment_category), ''), 'FORMATIVE') AS assessment_category
         FROM quiz_attempts qa
@@ -1030,13 +1311,14 @@ pub async fn sync_quiz_attempt_to_gradebook(
     .ok()
     .flatten();
 
-    let Some(r) = row else { return };
+    let Some(r) = row else { return false };
     let raw_score_opt: Option<i32> = r.try_get("score").ok().flatten();
-    let Some(raw_score) = raw_score_opt else { return };
+    let Some(raw_score) = raw_score_opt else { return false };
 
     let raw_student_id: Uuid = r.get("student_id");
     let hint_class_id: Option<Uuid> = r.try_get("class_id").ok().flatten();
     let hint_subject_id: Option<Uuid> = r.try_get("subject_id").ok().flatten();
+    let hint_teacher_id: Option<Uuid> = r.try_get("teacher_id").ok().flatten();
     let desc: Option<String> = r.try_get("description").ok().flatten();
     let title: String = r.get("title");
     let quiz_id: Uuid = r.get("quiz_id");
@@ -1054,16 +1336,35 @@ pub async fn sync_quiz_attempt_to_gradebook(
     let Some((student_id, class_id)) =
         resolve_canonical_student_and_class(pool, tenant_id, raw_student_id, hint_class_id).await
     else {
-        return;
+        return false;
     };
-    let Some((subject_id, subject_code, subject_name)) =
-        resolve_canonical_subject(pool, tenant_id, hint_subject_id, desc.as_deref()).await
+    if let Some(fcid) = filter_class_id {
+        if class_id != fcid {
+            return false;
+        }
+    }
+
+    let Some((subject_id, subject_code, subject_name)) = resolve_canonical_subject(
+        pool,
+        tenant_id,
+        hint_subject_id,
+        desc.as_deref(),
+        Some(&title),
+        hint_teacher_id,
+        Some(class_id),
+    )
+    .await
     else {
-        return;
+        return false;
     };
+    if let Some(fsid) = filter_subject_id {
+        if subject_id != fsid {
+            return false;
+        }
+    }
 
     let category = normalize_assessment_category(Some(&raw_cat), Some(&title));
-    let scaled_score = ((raw_score as f64) * 100.0 / (eff_max as f64)).clamp(0.0, 100.0);
+    let scaled_score = normalize_raw_score_pct(raw_score, eff_max, None);
     let academic_ctx = resolve_active_academic_context(pool, tenant_id).await;
 
     upsert_pedagogical_source_result(
@@ -1096,12 +1397,15 @@ pub async fn sync_quiz_attempt_to_gradebook(
     .await
     {
         tracing::warn!("sync_quiz_attempt_to_gradebook recompute error: {e}");
+        return false;
     }
+
+    true
 }
 
 /// Retroactively syncs all already-graded assignment submissions and CBT quiz attempts
 /// for the tenant (optionally scoped by class_id or subject_id) into `pedagogical_assessments`,
-/// `gradebooks`, `gradebook_entries`, and `gradebook_snapshots`. Returns count of synced records.
+/// `gradebooks`, `gradebook_entries`, and `gradebook_snapshots`. Returns count of actually synced records.
 pub async fn sync_all_graded_sources(
     pool: &PgPool,
     tenant_id: Uuid,
@@ -1119,7 +1423,7 @@ pub async fn sync_all_graded_sources(
         WHERE a.tenant_id = $1
           AND a.deleted_at IS NULL
           AND (sub.status ILIKE 'graded' OR sub.score IS NOT NULL)
-          AND ($2::uuid IS NULL OR a.class_id = $2)
+          AND ($2::uuid IS NULL OR a.class_id = $2 OR a.class_id IS NULL)
           AND ($3::uuid IS NULL OR a.subject_id = $3 OR a.subject_id IS NULL)
         ORDER BY sub.updated_at DESC
         LIMIT 2000
@@ -1133,8 +1437,17 @@ pub async fn sync_all_graded_sources(
     .unwrap_or_default();
 
     for sid in sub_ids {
-        sync_assignment_submission_to_gradebook(pool, tenant_id, sid).await;
-        synced_count += 1;
+        if sync_assignment_submission_to_gradebook_scoped(
+            pool,
+            tenant_id,
+            sid,
+            filter_class_id,
+            filter_subject_id,
+        )
+        .await
+        {
+            synced_count += 1;
+        }
     }
 
     let attempt_ids: Vec<Uuid> = sqlx::query_scalar(
@@ -1145,9 +1458,9 @@ pub async fn sync_all_graded_sources(
         WHERE qa.tenant_id = $1
           AND q.tenant_id = $1
           AND q.deleted_at IS NULL
-          AND qa.status ILIKE 'graded'
+          AND LOWER(TRIM(COALESCE(qa.status, ''))) IN ('graded', 'auto_graded', 'reviewed')
           AND qa.score IS NOT NULL
-          AND ($2::uuid IS NULL OR q.class_id = $2)
+          AND ($2::uuid IS NULL OR q.class_id = $2 OR q.class_id IS NULL)
           AND ($3::uuid IS NULL OR q.subject_id = $3 OR q.subject_id IS NULL)
         ORDER BY qa.updated_at DESC
         LIMIT 2000
@@ -1161,8 +1474,17 @@ pub async fn sync_all_graded_sources(
     .unwrap_or_default();
 
     for aid in attempt_ids {
-        sync_quiz_attempt_to_gradebook(pool, tenant_id, aid).await;
-        synced_count += 1;
+        if sync_quiz_attempt_to_gradebook_scoped(
+            pool,
+            tenant_id,
+            aid,
+            filter_class_id,
+            filter_subject_id,
+        )
+        .await
+        {
+            synced_count += 1;
+        }
     }
 
     synced_count
@@ -1176,10 +1498,38 @@ mod tests {
     fn test_normalize_assessment_category_explicit_and_title_inference() {
         assert_eq!(normalize_assessment_category(Some("ats"), None), "ATS");
         assert_eq!(normalize_assessment_category(Some("PAS"), None), "SAS");
+        assert_eq!(normalize_assessment_category(Some("ASAS"), None), "SAS");
         assert_eq!(normalize_assessment_category(Some("m2"), None), "SUMMATIVE_M2");
         assert_eq!(normalize_assessment_category(None, Some("UTS Bahasa Indonesia 7 Des")), "ATS");
-        assert_eq!(normalize_assessment_category(None, Some("PAS Ganjil Matematika")), "SAS");
+        assert_eq!(normalize_assessment_category(None, Some("ASAS Ganjil Matematika")), "SAS");
         assert_eq!(normalize_assessment_category(None, Some("Latihan Harian Bab 1")), "FORMATIVE");
+    }
+
+    #[test]
+    fn test_subject_matches_hint_and_formative_slot_mapping() {
+        assert!(subject_matches_hint(
+            "Pendidikan Agama Islam dan Budi Pekerti",
+            "PAI",
+            Some("Pendidikan Agama Islam & Budi Pekerti • PAKET C 12B"),
+            Some("Tugas Harian Bab 1"),
+        ));
+        assert!(!subject_matches_hint(
+            "Pendidikan Agama Islam dan Budi Pekerti",
+            "PAI",
+            Some("Matematika • PAKET C 12B"),
+            Some("Tugas Aljabar"),
+        ));
+        assert!((normalize_raw_score_pct(85, 40, None) - 85.0).abs() < 0.01);
+        assert!((normalize_raw_score_pct(32, 40, None) - 80.0).abs() < 0.01);
+
+        let mut m1 = None;
+        let mut m2 = None;
+        let mut m3 = None;
+        let flags = map_formative_scores_into_empty_slots(&mut m1, &mut m2, &mut m3, &[80.0, 90.0, 84.0, 88.0]);
+        assert_eq!(flags, [true, true, true]);
+        assert_eq!(m1, Some(80.0));
+        assert_eq!(m2, Some(90.0));
+        assert_eq!(m3, Some(86.0));
     }
 
     #[test]

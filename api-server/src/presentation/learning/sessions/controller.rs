@@ -113,6 +113,29 @@ async fn start(
 
     // Kasus 1: Sesi Terjadwal (Scheduled Session) dari Template Jadwal
     if let Some(sched_id) = payload.schedule_id {
+        if let Ok(Some(closure)) =
+            crate::presentation::academic::context::controller::get_active_kbm_closure_state(
+                &ctx.pool,
+                req_ctx.tenant_id,
+            )
+            .await
+        {
+            if closure.is_closed_for_date(Some(session_date)) {
+                let reason = closure
+                    .kbm_closed_reason
+                    .unwrap_or_else(|| "Masa Ujian ASAS / Akhir Semester".to_string());
+                return Err(ApiError::new(
+                    school_core::common::error::ApplicationError::Domain(
+                        school_core::common::error::DomainError::Validation(format!(
+                            "Jadwal KBM {} sedang ditutup ({}). Buka kembali KBM di menu Jadwal Pelajaran jika ingin memulai sesi reguler.",
+                            closure.semester_label, reason
+                        )),
+                    ),
+                    &req_ctx.request_id,
+                ));
+            }
+        }
+
         let schedule_row = sqlx::query(
             r#"
             SELECT cs.id, cs.tenant_id, cs.class_id, cs.subject_id, cs.teacher_id,
@@ -519,9 +542,22 @@ async fn list(
         }
     });
 
+    let kbm_closure =
+        crate::presentation::academic::context::controller::get_active_kbm_closure_state(
+            &ctx.pool,
+            req_ctx.tenant_id,
+        )
+        .await
+        .ok()
+        .flatten();
+    let kbm_is_closed = kbm_closure.as_ref().map(|c| c.kbm_is_closed).unwrap_or(false);
+    let kbm_closed_date_wib = kbm_closure.as_ref().and_then(|c| c.kbm_closed_date_wib);
+
     // Otomatis sinkronisasi sesi pembelajaran dari jadwal sekolah (class_schedules).
     // Kepala Sekolah, Guru, dan Siswa tidak perlu mengklik tombol "Mulai Sesi" secara manual
     // agar sesi hari ini otomatis tercipta dan berstatus sesuai jam operasional.
+    // Ketika KBM ditutup (masa ASAS/libur semester), sinkronisasi tidak membuat sesi baru
+    // pada tanggal penutupan ke depan.
     let target_sync_date = filter.date.or(filter.from_date);
     let sync_sql = r#"
         INSERT INTO learning_sessions (
@@ -565,6 +601,7 @@ async fn list(
         END
         WHERE cs.tenant_id = $1
           AND cs.deleted_at IS NULL
+          AND NOT ($3::boolean AND d::date >= COALESCE($4::date, (NOW() AT TIME ZONE 'Asia/Jakarta')::date))
           AND NOT EXISTS (
             SELECT 1 FROM learning_sessions ls 
             WHERE ls.tenant_id = cs.tenant_id 
@@ -577,6 +614,8 @@ async fn list(
     let _ = sqlx::query(sync_sql)
         .bind(req_ctx.tenant_id)
         .bind(target_sync_date)
+        .bind(kbm_is_closed)
+        .bind(kbm_closed_date_wib)
         .execute(&ctx.pool)
         .await;
 
@@ -681,6 +720,16 @@ async fn list(
               -- Teacher filter: only taught sessions
               CASE WHEN $11::boolean THEN (ls.teacher_id = $12::uuid OR ls.substitute_teacher_id = $12::uuid) ELSE TRUE END
           )
+          AND NOT (
+              -- When KBM is closed (ASAS / semester break), suppress unstarted scheduled phantom sessions
+              $13::boolean
+              AND COALESCE(ls.session_type, 'scheduled') = 'scheduled'
+              AND ls.started_at IS NULL
+              AND ($14::date IS NULL OR ls.session_date >= $14::date)
+              AND NOT EXISTS (
+                  SELECT 1 FROM session_attendances sa WHERE sa.session_id = ls.id
+              )
+          )
         ORDER BY ls.session_date DESC, ls.start_time DESC NULLS LAST, ls.created_at DESC
         LIMIT 200
         "#
@@ -697,6 +746,8 @@ async fn list(
     .bind(student_class_id)
     .bind(is_teacher && !is_management)
     .bind(resolved_actor_teacher_id)
+    .bind(kbm_is_closed)
+    .bind(kbm_closed_date_wib)
     .fetch_all(&ctx.pool)
     .await
     .map_err(|e| {

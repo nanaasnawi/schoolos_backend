@@ -227,6 +227,7 @@ pub struct GradebookSummaryRow {
     pub highest_competency_desc: Option<String>,
     pub lowest_competency_desc: Option<String>,
     pub formatif_notes: Option<String>,
+    pub formatif_score: Option<f64>,
 }
 
 struct EvaluatedGrade {
@@ -771,7 +772,7 @@ async fn save_gradebook(
             kktp = COALESCE(EXCLUDED.kktp, gradebooks.kktp),
             highest_competency_desc = COALESCE(EXCLUDED.highest_desc, gradebooks.highest_competency_desc),
             lowest_competency_desc = COALESCE(EXCLUDED.lowest_desc, gradebooks.lowest_competency_desc),
-            formatif_notes = COALESCE(EXCLUDED.formatif_notes, gradebooks.formatif_notes),
+            formatif_notes = COALESCE(NULLIF(TRIM(EXCLUDED.formatif_notes), ''), gradebooks.formatif_notes),
             updated_at = NOW()
         "#
     )
@@ -800,11 +801,14 @@ async fn save_gradebook(
         school_core::common::error::InfrastructureError::Database(e)
     ), &req_ctx.request_id))?;
 
-    // Batch delete all previous component entries (single query)
+    // Batch delete all previous manual/summative component entries (preserve auto-synced Formatif Harian)
     let _ = sqlx::query(
         r#"
         DELETE FROM gradebook_entries
-        WHERE student_id = ANY($1) AND class_id = ANY($2) AND subject_id = $3
+        WHERE student_id = ANY($1)
+          AND class_id = ANY($2)
+          AND subject_id = $3
+          AND component_name <> 'Formatif Harian (Tugas & Kuis)'
         "#,
     )
     .bind(&gb_student_ids)
@@ -1209,6 +1213,9 @@ async fn get_gradebook_summary(
             let m2 = component_map.get(&(sid, "Sumatif M2".to_string())).copied();
             let m3 = component_map.get(&(sid, "Sumatif M3".to_string())).copied();
             let m4 = component_map.get(&(sid, "Sumatif M4".to_string())).copied();
+            let formatif_sc = component_map
+                .get(&(sid, "Formatif Harian (Tugas & Kuis)".to_string()))
+                .copied();
 
             GradebookSummaryRow {
                 student_id: sid,
@@ -1229,6 +1236,7 @@ async fn get_gradebook_summary(
                 highest_competency_desc: r.try_get("highest_competency_desc").ok(),
                 lowest_competency_desc: r.try_get("lowest_competency_desc").ok(),
                 formatif_notes: r.try_get("formatif_notes").ok(),
+                formatif_score: formatif_sc,
             }
         })
         .collect();
