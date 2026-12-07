@@ -111,7 +111,7 @@ pub async fn apply_kbm_closure_state(
         let default_reason = cleaned_reason.unwrap_or_else(|| {
             "Ujian ASAS — Jadwal KBM reguler ditutup sementara".to_string()
         });
-        sqlx::query(
+        let res = sqlx::query(
             r#"
             UPDATE academic_years
             SET kbm_is_closed = TRUE,
@@ -129,6 +129,32 @@ pub async fn apply_kbm_closure_state(
         .execute(pool)
         .await?;
 
+        if res.rows_affected() == 0 {
+            sqlx::query(
+                r#"
+                UPDATE academic_years
+                SET is_active = TRUE,
+                    kbm_is_closed = TRUE,
+                    kbm_closed_semester = current_semester,
+                    kbm_closed_reason = $2,
+                    kbm_closed_at = COALESCE(kbm_closed_at, NOW()),
+                    kbm_closed_by = COALESCE($3, kbm_closed_by),
+                    updated_at = NOW()
+                WHERE id = (
+                    SELECT id FROM academic_years
+                    WHERE tenant_id = $1 AND deleted_at IS NULL
+                    ORDER BY is_active DESC, updated_at DESC, start_date DESC
+                    LIMIT 1
+                )
+                "#,
+            )
+            .bind(tenant_id)
+            .bind(&default_reason)
+            .bind(actor_id)
+            .execute(pool)
+            .await?;
+        }
+
         let today_wib = today_wib_date();
         sqlx::query(
             r#"
@@ -141,7 +167,7 @@ pub async fn apply_kbm_closure_state(
               AND COALESCE(ls.session_type, 'scheduled') = 'scheduled'
               AND ls.session_date >= $2
               AND ls.started_at IS NULL
-              AND COALESCE(NULLIF(TRIM(ls.topic), ''), '') = ''
+              AND COALESCE(NULLIF(TRIM(ls.notes), ''), '') = ''
               AND ls.status IN ('scheduled', 'active', 'completed')
               AND NOT EXISTS (
                   SELECT 1 FROM session_attendances sa WHERE sa.session_id = ls.id
@@ -154,7 +180,7 @@ pub async fn apply_kbm_closure_state(
         .execute(pool)
         .await?;
     } else {
-        sqlx::query(
+        let res = sqlx::query(
             r#"
             UPDATE academic_years
             SET kbm_is_closed = FALSE,
@@ -166,9 +192,33 @@ pub async fn apply_kbm_closure_state(
             "#,
         )
         .bind(tenant_id)
-        .bind(cleaned_reason)
+        .bind(&cleaned_reason)
         .execute(pool)
         .await?;
+
+        if res.rows_affected() == 0 {
+            sqlx::query(
+                r#"
+                UPDATE academic_years
+                SET is_active = TRUE,
+                    kbm_is_closed = FALSE,
+                    kbm_closed_reason = $2,
+                    kbm_closed_at = NULL,
+                    kbm_closed_by = NULL,
+                    updated_at = NOW()
+                WHERE id = (
+                    SELECT id FROM academic_years
+                    WHERE tenant_id = $1 AND deleted_at IS NULL
+                    ORDER BY is_active DESC, updated_at DESC, start_date DESC
+                    LIMIT 1
+                )
+                "#,
+            )
+            .bind(tenant_id)
+            .bind(&cleaned_reason)
+            .execute(pool)
+            .await?;
+        }
     }
 
     get_active_kbm_closure_state(pool, tenant_id).await

@@ -39,7 +39,7 @@ WHERE ls.deleted_at IS NULL
   AND COALESCE(ls.session_type, 'scheduled') = 'scheduled'
   AND ls.session_date >= DATE '2026-12-07'
   AND ls.started_at IS NULL
-  AND COALESCE(NULLIF(TRIM(ls.topic), ''), '') = ''
+  AND COALESCE(NULLIF(TRIM(ls.notes), ''), '') = ''
   AND ls.status IN ('scheduled', 'active', 'completed')
   AND EXISTS (
       SELECT 1

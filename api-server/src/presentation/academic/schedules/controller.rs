@@ -95,7 +95,7 @@ pub fn schedule_routes() -> Router<ApplicationContext> {
     Router::new()
         .route("/", post(create).get(list))
         .route("/today", get(today_schedules))
-        .route("/kbm-status", get(get_kbm_status).put(update_kbm_status))
+        .route("/kbm-status", get(get_kbm_status).put(update_kbm_status).post(update_kbm_status))
         .route("/{id}", put(update_schedule).delete(delete_schedule))
 }
 
