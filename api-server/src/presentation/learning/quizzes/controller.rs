@@ -3412,7 +3412,11 @@ fn build_attempt_answer_detail_dto(
     let ans_is_correct: Option<bool> = a.try_get("ans_is_correct").ok().flatten();
     let choice_is_correct: Option<bool> = a.try_get("choice_is_correct").ok().flatten();
     let exposed_is_correct = if is_teacher_actor {
-        ans_is_correct.or(choice_is_correct)
+        if attempt_is_graded {
+            ans_is_correct.or(choice_is_correct)
+        } else {
+            choice_is_correct.or(ans_is_correct)
+        }
     } else if attempt_is_graded {
         ans_is_correct
     } else {
