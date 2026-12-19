@@ -770,8 +770,8 @@ async fn save_gradebook(
             ats_score = COALESCE(EXCLUDED.ats_score, gradebooks.ats_score),
             sas_score = COALESCE(EXCLUDED.sas_score, gradebooks.sas_score),
             kktp = COALESCE(EXCLUDED.kktp, gradebooks.kktp),
-            highest_competency_desc = COALESCE(EXCLUDED.highest_desc, gradebooks.highest_competency_desc),
-            lowest_competency_desc = COALESCE(EXCLUDED.lowest_desc, gradebooks.lowest_competency_desc),
+            highest_competency_desc = COALESCE(EXCLUDED.highest_competency_desc, gradebooks.highest_competency_desc),
+            lowest_competency_desc = COALESCE(EXCLUDED.lowest_competency_desc, gradebooks.lowest_competency_desc),
             formatif_notes = COALESCE(NULLIF(TRIM(EXCLUDED.formatif_notes), ''), gradebooks.formatif_notes),
             updated_at = NOW()
         "#
